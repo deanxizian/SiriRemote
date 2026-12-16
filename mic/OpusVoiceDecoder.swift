@@ -7,25 +7,12 @@
 //  one packet per BLE HID report 0xFA, only while the Siri button is held. The remote
 //  only ever SENDS audio, so this is DECODE-ONLY: no encoder is linked into the app.
 //
-//  Frames reach here already stripped of their report header by the HCI parser (stage ②);
-//  this takes the bare Opus payload and returns 48 kHz mono PCM. The decoder is created at
-//  48 kHz on purpose — libopus upsamples the 16 kHz wideband content internally, so the
-//  output drops straight into Speech.framework / AVAudioEngine without a resample step.
-//
-//  Validated 2026-07-23 by an encode→decode round-trip against Homebrew libopus 1.6.1
-//  (960 samples out, non-silent). See mic/test_decoder.swift.
-//
-//  libopus is BSD-licensed and GPL-3.0-compatible. Build dependency: `brew install opus`.
-//
+//  The router writes 48 kHz mono PCM to the stereo ring. The decoder uses
+//  the pinned static libopus built by dist/build-opus.sh.
 
 import Foundation
-import AVFoundation
 
 final class OpusVoiceDecoder {
-    /// Output sample rate. 48 kHz feeds Speech.framework directly; libopus handles the
-    /// 16 kHz-wideband → 48 kHz upsample for us.
-    let sampleRate: Int32
-
     /// The remote's frame is 20 ms; at 48 kHz that is 960 samples. We size every decode
     /// buffer to 120 ms (5760) so a merged or oversized packet can never overrun.
     private let maxFrameSamples: Int32 = 5760
@@ -37,7 +24,6 @@ final class OpusVoiceDecoder {
         var err: Int32 = 0
         guard let d = opus_decoder_create(sampleRate, 1, &err), err == 0 else { return nil }
         self.decoder = d
-        self.sampleRate = sampleRate
     }
 
     deinit { opus_decoder_destroy(decoder) }
@@ -71,25 +57,9 @@ final class OpusVoiceDecoder {
         pcm.removeLast(pcm.count - Int(n))
         return pcm
     }
-
-    /// Wrap decoded PCM in a Float32 mono buffer for Speech.framework
-    /// (`SFSpeechAudioBufferRecognitionRequest.append`).
-    func floatBuffer(_ samples: [Int16]) -> AVAudioPCMBuffer? {
-        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32,
-                                      sampleRate: Double(sampleRate),
-                                      channels: 1, interleaved: false),
-              let buf = AVAudioPCMBuffer(pcmFormat: fmt,
-                                         frameCapacity: AVAudioFrameCount(samples.count)),
-              let chan = buf.floatChannelData else { return nil }
-        buf.frameLength = AVAudioFrameCount(samples.count)
-        for i in 0..<samples.count { chan[0][i] = Float(samples[i]) / 32768.0 }
-        return buf
-    }
 }
 
-/// Minimal little-endian 16-bit PCM WAV serializer — for hearing decoded remote audio
-/// during bring-up (stage ② dumps a capture, we decode it and write a .wav to listen).
-/// Not used in the shipping path; keep it, it is the fastest way to prove a real capture.
+/// Used only by the router's explicit --wav diagnostic.
 enum WavWriter {
     static func data(_ samples: [Int16], sampleRate: Int32) -> Data {
         let bytesPerSample = 2, channels = 1

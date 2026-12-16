@@ -12,6 +12,8 @@ trap cleanup EXIT
 /usr/bin/swiftc -warnings-as-errors \
     "$ROOT_DIR/SiriRemoteCore/Sources/SiriRemoteCore/FixedButtonHoldState.swift" \
     "$ROOT_DIR/SiriRemoteCore/Sources/SiriRemoteCore/HeldButtonOutput.swift" \
+    "$ROOT_DIR/app/RemoteEventSource.swift" \
+    "$ROOT_DIR/app/FixedKeyEmitter.swift" \
     "$ROOT_DIR/app/HeldButtonEmitter.swift" \
     "$ROOT_DIR/script/test_button_events.swift" \
     -o "$TEST_WORK/ButtonEventTests"

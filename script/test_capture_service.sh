@@ -162,4 +162,32 @@ signature_authority='Developer ID Application: ZIAN XI (96M7FW2XLU)'
 component_mode=777
 ! exercise_signature_verifier
 
+# A failed command substitution must restore only in the parent. Run the actual
+# installer trap in a fresh Bash with no access to any production cleanup bodies.
+test_script="$WORK/rollback.sh"
+cat > "$test_script" <<'EOF'
+set -euo pipefail
+restore_previous() { echo "restore:$BASH_SUBSHELL" >> "$TRACE"; }
+cleanup_install_state() { echo cleanup >> "$TRACE"; }
+EOF
+sed -n '/^arm_rollback() {$/,/^}$/p' "$ROOT_DIR/dist/pkg/postinstall" >> "$test_script"
+sed -n '/^capture_start() {$/,/^}$/p' "$ROOT_DIR/dist/capture-service.sh" >> "$test_script"
+cat >> "$test_script" <<'EOF'
+capture_verify_app() { return 0; }
+capture_command() { return 7; }
+arm_rollback
+if [ "$1" = fail ]; then capture_start; fi
+if [ "$1" = nested ]; then result="$(false)"; fi
+trap - EXIT INT TERM HUP
+EOF
+printf 'restore:0\ncleanup\n' > "$WORK/expected"
+for failure in fail nested; do
+    : > "$TRACE"
+    if TRACE="$TRACE" /bin/bash "$test_script" "$failure"; then exit 1; fi
+    cmp "$TRACE" "$WORK/expected"
+done
+: > "$TRACE"
+TRACE="$TRACE" /bin/bash "$test_script" success
+[ ! -s "$TRACE" ]
+
 echo 'Capture migration, approval, stop bounds and fixed cleanup targets: PASS'

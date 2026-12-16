@@ -1,5 +1,5 @@
 #!/bin/bash
-set -Eeuo pipefail
+set -euo pipefail
 
 [ "$(id -u)" -eq 0 ] || { echo "SiriRemote postinstall must run as root" >&2; exit 1; }
 
@@ -188,6 +188,8 @@ bootstrap_capture() {
 
 restore_previous() {
     set +e
+    # A missing backup must never be mistaken for a first installation.
+    load_backup_state || return 1
     # A failed live-process check can mean a duplicate or wrong-path process survived. Stop every
     # UI instance before replacing bundles, then prove the restored App has exactly one owner.
     stop_siriremote_processes || true
@@ -274,10 +276,17 @@ verify_single_live_app() {
     return 1
 }
 
-load_backup_state
+arm_rollback() {
+    # An inherited ERR trap also runs inside $(capture_command ...). The child
+    # could consume the backup before the parent tried to restore it again.
+    trap 'code=$?; trap - EXIT INT TERM HUP; if restore_previous; then cleanup_install_state; fi; exit "$code"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+}
 
-trap 'code=$?; trap - ERR INT TERM HUP; if restore_previous; then cleanup_install_state; fi; exit "$code"' \
-    ERR INT TERM HUP
+load_backup_state
+arm_rollback
 
 [ -d "$APP" ] || {
     echo "SiriRemote payload is missing from its fixed path: $APP" >&2
@@ -354,7 +363,7 @@ stop_siriremote_processes
 /bin/launchctl asuser "$console_uid" /usr/bin/open -n "$APP" --args --settings
 verify_single_live_app "$console_uid"
 
-trap - ERR INT TERM HUP
+trap - EXIT INT TERM HUP
 cleanup_install_state
 
 exit 0

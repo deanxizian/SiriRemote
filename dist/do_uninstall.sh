@@ -32,20 +32,33 @@ fi
 /bin/rm -f "$PLIST"
 /bin/rm -rf "$APP" "$DRIVER" "$SUPPORT" "$LOG_DIR" "$RUNTIME_DIR" "$INSTALL_STATE"
 
-console_user="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)"
-if [ -n "$console_user" ] && [ "$console_user" != "root" ] && [ "$console_user" != "loginwindow" ]; then
-    user_home="$(/usr/bin/dscl . -read "/Users/$console_user" NFSHomeDirectory 2>/dev/null \
-        | /usr/bin/awk '{print $2}')"
-    if [ -n "$user_home" ] && [ -d "$user_home/Library" ]; then
-        /bin/rm -rf "$user_home/Library/Application Support/SiriRemote"
-        /bin/rm -rf "$user_home/Library/Logs/SiriRemote"
-        /bin/rm -rf "$user_home/Library/Caches/com.deanxi.siriremote"
-        /bin/rm -rf "$user_home/Library/Saved Application State/com.deanxi.siriremote.savedState"
-        /bin/rm -f "$user_home/Library/Preferences/com.deanxi.siriremote.plist"
-        if [ -d "$user_home/Library/Preferences/ByHost" ]; then
-            /usr/bin/find "$user_home/Library/Preferences/ByHost" -maxdepth 1 -type f \
-                -name 'com.deanxi.siriremote.*.plist' -delete
-        fi
+# Resolve the console user's home through the account database via sudo -H.
+# Run only this user-data step as that UID. Never parse a space-delimited path
+# or perform recursive, user-controlled directory traversal as root.
+console_uid="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+if [[ "$console_uid" =~ ^[1-9][0-9]*$ ]] && [ "$console_uid" -ne 65534 ]; then
+    if ! /usr/bin/sudo -H -u "#$console_uid" -- /bin/bash -s -- "$console_uid" <<'USER_CLEANUP'
+set -eu
+uid="$1"
+[ "$(/usr/bin/id -u)" = "$uid" ] && [ "$uid" -gt 0 ] || exit 1
+case "$HOME" in /*) ;; *) exit 1 ;; esac
+[ "$HOME" != / ] && [ ! -L "$HOME" ] && [ "$(/usr/bin/stat -f %u "$HOME")" = "$uid" ] || exit 1
+[ -d "$HOME/Library" ] || exit 0
+cd -P "$HOME/Library"
+[ "$PWD" = "$HOME/Library" ] && [ "$(/usr/bin/stat -f %u .)" = "$uid" ] || exit 1
+for target in "Application Support/SiriRemote" "Logs/SiriRemote" \
+              "Caches/com.deanxi.siriremote" \
+              "Saved Application State/com.deanxi.siriremote.savedState" \
+              "Preferences/com.deanxi.siriremote.plist"; do
+    [ ! -L "${target%/*}" ] || continue
+    /bin/rm -rf "./$target"
+done
+if [ ! -L Preferences ] && [ ! -L Preferences/ByHost ] && [ -d Preferences/ByHost ]; then
+    /usr/bin/find Preferences/ByHost -maxdepth 1 -type f -name 'com.deanxi.siriremote.*.plist' -delete
+fi
+USER_CLEANUP
+    then
+        echo "Warning: user data cleanup skipped or incomplete for UID $console_uid" >&2
     fi
 fi
 

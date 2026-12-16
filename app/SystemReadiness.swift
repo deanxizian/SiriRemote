@@ -41,7 +41,7 @@ enum SystemReadiness {
         return token
     }()
 
-    static func snapshot() -> SystemReadinessSnapshot {
+    @MainActor static func snapshot() -> SystemReadinessSnapshot {
         let fm = FileManager.default
         let bundlePath = Bundle.main.bundleURL.path
         let registration = CaptureService.status
@@ -91,11 +91,6 @@ enum SystemReadiness {
         // The service runs as root. EPERM proves that the PID exists even though this user process
         // is not allowed to signal it.
         return errno == EPERM
-    }
-
-    static func requestAccessibility() {
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
     }
 
     static func openAccessibilitySettings() { openPrivacyPane("Privacy_Accessibility") }

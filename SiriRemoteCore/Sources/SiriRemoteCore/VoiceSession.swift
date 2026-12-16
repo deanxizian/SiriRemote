@@ -97,7 +97,7 @@ public struct VoiceSession {
         }
         guard let started = pressedAt else { return [] }
         pressedAt = nil
-        if now - started + 1e-9 < SiriButtonGestureMachine.holdThreshold {
+        if !SiriButtonGestureMachine.reachedHold(from: started, at: now) {
             return abort(reason: nil)
         }
         releasedAt = now
@@ -145,7 +145,7 @@ public struct VoiceSession {
                 return [.startRecognition(session)]
             }
             if !preparationRequested, let pressedAt,
-               now - pressedAt + 1e-9 >= SiriButtonGestureMachine.holdThreshold,
+               SiriButtonGestureMachine.reachedHold(from: pressedAt, at: now),
                audio.available, audio.active, audio.write > 0 {
                 audioGeneration = audio.generation
                 preparationRequested = true

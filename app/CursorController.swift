@@ -13,18 +13,9 @@ import AppKit
 class CursorController {
     private let buttonStateLock = NSLock()
     private var leftButtonState = SyntheticMouseButtonLatch()
-    private var dragging = false
-
-    var isDragging: Bool {
-        buttonStateLock.lock()
-        defer { buttonStateLock.unlock() }
-        return dragging
-    }
 
     var isClickActive: Bool {
-        buttonStateLock.lock()
-        defer { buttonStateLock.unlock() }
-        return leftButtonState.isDown
+        buttonStateLock.withLock { leftButtonState.isDown }
     }
 
     // Sub-pixel accumulator: a slow, precise move can be <1px/frame; accumulate the fraction so it
@@ -43,11 +34,13 @@ class CursorController {
     private var displayBounds: [CGRect] = []
     private var screenObserver: NSObjectProtocol?
 
+    @MainActor
     init() {
         refreshDisplayBounds()
+        let refresh: @MainActor @Sendable () -> Void = { [weak self] in self?.refreshDisplayBounds() }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil, queue: .main) { [weak self] _ in self?.refreshDisplayBounds() }
+            object: nil, queue: .main) { _ in MainActor.assumeIsolated { refresh() } }
     }
 
     deinit {
@@ -59,9 +52,7 @@ class CursorController {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return }
         let rects = ids.prefix(Int(count)).map { CGDisplayBounds($0) }
-        displayLock.lock()
-        displayBounds = Array(rects)
-        displayLock.unlock()
+        displayLock.withLock { displayBounds = rects }
     }
 
     /// Keep a move target on a real display.
@@ -78,9 +69,7 @@ class CursorController {
     /// (see `crossToNeighbour`) or, if there is nothing that way, clamped back into the display the
     /// cursor is on.
     private func clampToDisplays(_ target: CGPoint, from current: CGPoint) -> CGPoint {
-        displayLock.lock()
-        let rects = displayBounds
-        displayLock.unlock()
+        let rects = displayLock.withLock { displayBounds }
         guard !rects.isEmpty else { return target }
         if rects.contains(where: { $0.contains(target) }) { return target }
 
@@ -165,9 +154,7 @@ class CursorController {
         let pos = CGEvent(source: nil)?.location ?? .zero
         let target = clampToDisplays(CGPoint(x: pos.x + moveX, y: pos.y + moveY), from: pos)
 
-        let eventType: CGEventType = isDragging ? .leftMouseDragged : .mouseMoved
-        guard let event = CGEvent(mouseEventSource: nil, mouseType: eventType,
-                                  mouseCursorPosition: target, mouseButton: .left) else { return }
+        guard let event = RemoteEventSource.mouse(.mouseMoved, at: target) else { return }
         event.post(tap: .cghidEventTap)
     }
 
@@ -189,11 +176,9 @@ class CursorController {
 
         // Create both halves before posting either one. A failure can therefore never leave a down
         // without an up, and there is no artificial sleep during which Accessibility can be revoked.
-        guard let downEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
-                                      mouseCursorPosition: currentPosition, mouseButton: .left),
-              let upEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
-                                    mouseCursorPosition: currentPosition, mouseButton: .left),
-              beginLeftButton(dragging: false) else {
+        guard let downEvent = RemoteEventSource.mouse(.leftMouseDown, at: currentPosition),
+              let upEvent = RemoteEventSource.mouse(.leftMouseUp, at: currentPosition),
+              buttonStateLock.withLock({ leftButtonState.beginDown() }) else {
             return
         }
         downEvent.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
@@ -206,43 +191,12 @@ class CursorController {
     func performRightClick() {
         guard AXIsProcessTrusted() else { return }
         let currentPosition = CGEvent(source: nil)?.location ?? .zero
-        guard let downEvent = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown,
-                                      mouseCursorPosition: currentPosition, mouseButton: .right),
-              let upEvent = CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp,
-                                    mouseCursorPosition: currentPosition, mouseButton: .right) else {
+        guard let downEvent = RemoteEventSource.mouse(.rightMouseDown, at: currentPosition, button: .right),
+              let upEvent = RemoteEventSource.mouse(.rightMouseUp, at: currentPosition, button: .right) else {
             return
         }
         downEvent.post(tap: .cghidEventTap)
         upEvent.post(tap: .cghidEventTap)
-    }
-
-    func mouseDown() {
-        guard AXIsProcessTrusted() else { return }
-        let currentPosition = CGEvent(source: nil)?.location ?? .zero
-        guard let event = CGEvent(
-            mouseEventSource: nil,
-            mouseType: .leftMouseDown,
-            mouseCursorPosition: currentPosition,
-            mouseButton: .left
-        ) else {
-            return
-        }
-        guard beginLeftButton(dragging: true) else { return }
-        event.post(tap: CGEventTapLocation.cghidEventTap)
-    }
-
-    func mouseUp() {
-        let currentPosition = CGEvent(source: nil)?.location ?? .zero
-        guard let event = CGEvent(
-            mouseEventSource: nil,
-            mouseType: .leftMouseUp,
-            mouseCursorPosition: currentPosition,
-            mouseButton: .left
-        ) else {
-            return
-        }
-        guard finishLeftButton() else { return }
-        event.post(tap: CGEventTapLocation.cghidEventTap)
     }
 
     /// Stop/sleep/permission teardown. A redundant physical mouse-up is deliberately avoided: only
@@ -253,38 +207,18 @@ class CursorController {
         resetMoveAccumulator()
         guard shouldRelease else { return false }
         let currentPosition = CGEvent(source: nil)?.location ?? .zero
-        CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
-                mouseCursorPosition: currentPosition, mouseButton: .left)?
+        RemoteEventSource.mouse(.leftMouseUp, at: currentPosition)?
             .post(tap: .cghidEventTap)
         return true
     }
 
-    private func beginLeftButton(dragging: Bool) -> Bool {
-        buttonStateLock.lock()
-        defer { buttonStateLock.unlock() }
-        guard leftButtonState.beginDown() else { return false }
-        self.dragging = dragging
-        return true
-    }
-
     private func finishLeftButton() -> Bool {
-        buttonStateLock.lock()
-        defer { buttonStateLock.unlock() }
-        let shouldRelease = leftButtonState.endUp()
-        dragging = false
-        return shouldRelease
+        buttonStateLock.withLock { leftButtonState.endUp() }
     }
 
     /// Shared pixel-scroll path for the outer ring and two-finger scrolling.
     func scroll(deltaX: Int32, deltaY: Int32) {
-        guard let event = CGEvent(
-            scrollWheelEvent2Source: nil,
-            units: .pixel,
-            wheelCount: 2,
-            wheel1: deltaY,
-            wheel2: deltaX,
-            wheel3: 0
-        ) else {
+        guard let event = RemoteEventSource.scroll(x: deltaX, y: deltaY) else {
             return
         }
         event.post(tap: CGEventTapLocation.cghidEventTap)

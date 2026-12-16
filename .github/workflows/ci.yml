@@ -63,6 +63,12 @@ jobs:
         run: swift test --package-path SiriRemoteCore
       - name: Verify platform key-repeat encoding without posting input
         run: bash script/test_button_events.sh
+      - name: Replay HID and multitouch without accessing real devices
+        run: bash script/test_input_replay.sh
+      - name: Verify configuration recovery and user cleanup in temporary directories
+        run: |
+          bash script/test_config_store.sh
+          bash script/test_uninstall_paths.sh
       - name: Verify production voice coordinator with isolated platform effects
         run: bash script/test_voice_coordinator.sh
 

@@ -7,7 +7,7 @@ enum VoiceKeyEmitter {
     private static let syntheticMarker: Int64 = 0x53524D46 // SRMF
 
     static func post(_ edge: VoiceKeyEvent) -> Bool {
-        guard let source = CGEventSource(stateID: .hidSystemState),
+        guard let source = RemoteEventSource.make(.hidSystemState),
               let event = CGEvent(
                 keyboardEventSource: source,
                 virtualKey: edge.key.keyCode,

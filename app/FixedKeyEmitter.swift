@@ -1,3 +1,4 @@
+import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 
@@ -6,23 +7,19 @@ import CoreGraphics
 /// Keeping this API typed prevents hand-edited strings from reintroducing the retired generic
 /// shortcut engine. Held/repeating keys use HeldButtonEmitter instead of this tap-only path.
 enum FixedKeyEmitter {
-    enum Key {
-        case enter
-        case delete
-        case up
-        case down
-        case left
-        case right
-
-        var keyCode: CGKeyCode {
-            switch self {
-            case .enter: return CGKeyCode(kVK_Return)
-            case .delete: return CGKeyCode(kVK_Delete)
-            case .up: return CGKeyCode(kVK_UpArrow)
-            case .down: return CGKeyCode(kVK_DownArrow)
-            case .left: return CGKeyCode(kVK_LeftArrow)
-            case .right: return CGKeyCode(kVK_RightArrow)
-            }
+    @MainActor
+    static func tapMedia(_ button: FixedRemoteButton) {
+        let code: Int32
+        switch button {
+        case .playPause: code = NX_KEYTYPE_PLAY
+        case .mute: code = NX_KEYTYPE_MUTE
+        default: return
+        }
+        guard let down = RemoteEventSource.media(code, edge: .down),
+              let up = RemoteEventSource.media(code, edge: .up) else { return }
+        down.post(tap: .cgSessionEventTap)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            up.post(tap: .cgSessionEventTap)
         }
     }
 
@@ -40,8 +37,8 @@ enum FixedKeyEmitter {
         flag: CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x8)
     )
 
-    static func tap(_ key: Key) {
-        post(key.keyCode, modifiers: [])
+    static func sendReturn() {
+        post(CGKeyCode(kVK_Return), modifiers: [])
     }
 
     static func lockScreen() {
@@ -49,36 +46,27 @@ enum FixedKeyEmitter {
     }
 
     private static func post(_ keyCode: CGKeyCode, modifiers: [Modifier]) {
-        let source = CGEventSource(stateID: .combinedSessionState)
+        guard let source = RemoteEventSource.make() else { return }
         var flags: CGEventFlags = []
+        var events: [CGEvent] = []
+        func append(_ code: CGKeyCode, down: Bool) -> Bool {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
+            else { return false }
+            event.flags = flags
+            events.append(event)
+            return true
+        }
 
+        // Construct the entire chord before posting any modifiers or the lock-screen Q.
         for modifier in modifiers {
             flags.insert(modifier.flag)
-            let event = CGEvent(
-                keyboardEventSource: source,
-                virtualKey: modifier.keyCode,
-                keyDown: true
-            )
-            event?.flags = flags
-            event?.post(tap: .cghidEventTap)
+            guard append(modifier.keyCode, down: true) else { return }
         }
-
-        let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
-        down?.flags = flags
-        up?.flags = flags
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
-
+        guard append(keyCode, down: true), append(keyCode, down: false) else { return }
         for modifier in modifiers.reversed() {
             flags.remove(modifier.flag)
-            let event = CGEvent(
-                keyboardEventSource: source,
-                virtualKey: modifier.keyCode,
-                keyDown: false
-            )
-            event?.flags = flags
-            event?.post(tap: .cghidEventTap)
+            guard append(modifier.keyCode, down: false) else { return }
         }
+        for event in events { event.post(tap: .cghidEventTap) }
     }
 }

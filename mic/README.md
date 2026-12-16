@@ -19,8 +19,22 @@ On stop/disconnect, Capture revokes the generation first, sends SIGTERM, reaps a
 only escalates surviving children to SIGKILL after 400 ms. The next producer starts after reaping.
 PacketLogger is prewarmed once at service startup, then runs only during a Siri-button lease.
 
+Starting with 0.3.3 the App supplies the triggering interface's registry ID. Capture passes the
+numeric ID as `--remote-service`. Router verifies the A2854 and its unique address in IOKit,
+checks the device again during decoding, and uses an explicit HCI handle if available. Otherwise
+it requires a single unambiguous A2854 and one ACL/ATT stream. A changed stream, a reused active
+handle or another remote ends the session. The address stays in memory. A new hold uses a new
+router instance. The App also cancels audio on a second remote arrival.
+
+Authenticated heartbeats originate from the App's main-loop poll, about every 250 ms. Capture
+expires the owner after 1.5 seconds without a fresh heartbeat. The independent HAL lease remains
+at most 500 ms. Read-only snapshots never renew the lease. PacketLogger still writes a temporary
+session file. Continuous system HCI file logging is never enabled by this version. When the
+installer's protected backup shows it was originally off or absent, the previous default is
+cleared while preserving the other existing dictionary entries.
+
 For offline parser work, use Router's `--no-ring --pklg FILE --exit-on-eof`. Production ring writes
-require the root service's current `--generation`; there is no independent unprivileged producer.
+require the root service's current `--generation` and `--remote-service`. There is no independent unprivileged producer.
 
 Component builds:
 

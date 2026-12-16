@@ -9,6 +9,8 @@ final class VoiceCoordinator {
     private let inputSource = DoubaoInputSourceCoordinator()
     private let triggerKey = VoiceKeyLatch(post: VoiceKeyEmitter.post)
     private let demand = RemoteAudioDemand()
+    private var serviceID: UInt64 = 0
+    private var additionalRemotePresent = false
     private var target: VoiceTarget = .doubao
     private lazy var shortcut = VoiceShortcutController(
         setShortcut: { [weak self] shortcut, down in
@@ -34,6 +36,7 @@ final class VoiceCoordinator {
     private var pollTimer: Timer?
     private var tapTimer: Timer?
     private var deferredReturn = false
+    var mediaFilter: MediaKeyFilter?
     var onSwitchVoiceTarget: (() -> Void)?
     var onSwitchVoiceTargetUnavailable: (() -> Void)?
 
@@ -49,8 +52,23 @@ final class VoiceCoordinator {
         self.target = target
     }
 
-    func handleSiri(pressed: Bool) {
+    func setAdditionalRemotePresent(_ present: Bool) {
+        additionalRemotePresent = present
+        if present && voice.phase != .idle {
+            abortRecording(reason: "多只遥控器连接，已停止语音采集")
+        }
+    }
+
+    func handleSiri(pressed: Bool, serviceID: UInt64) {
         let now = clock()
+        if pressed {
+            if !gesture.isPhysicallyPressed {
+                self.serviceID = serviceID
+                if target == .typeless { mediaFilter?.beginTypelessHold() }
+            }
+        } else {
+            consumePendingVolume(ending: true)
+        }
         let commands = pressed ? gesture.press(at: now)
             : gesture.release(at: now, holdThreshold: SiriButtonGestureMachine.holdThreshold)
         applyGesture(commands, at: now)
@@ -64,7 +82,7 @@ final class VoiceCoordinator {
             case .endVoice: apply(voice.release(at: now))
             case .sendReturn:
                 if voice.phase == .draining || shortcut.isBusy { deferredReturn = true }
-                else { FixedKeyEmitter.tap(.enter) }
+                else { FixedKeyEmitter.sendReturn() }
             case .switchVoiceTarget:
                 // A double tap does not truncate an earlier recording's sealed audio tail or
                 // interrupt an in-flight Typeless stop shortcut. The user can retry once idle.
@@ -101,7 +119,21 @@ final class VoiceCoordinator {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    // The NX stream can arrive before (or without) an HID value, including
+    // while main is busy. Drain it before recognizing a tap or starting audio.
+    private func consumePendingVolume(ending: Bool = false) {
+        if let key = mediaFilter?.takeVolume(ending: ending) {
+            _ = applyVoiceVolumeButton(key)
+        }
+    }
+
     func handleVoiceVolumeButton(_ button: VoiceVolumeButton) -> Bool {
+        // Preserve arrival order when HID and NX both report mode selections.
+        consumePendingVolume()
+        return applyVoiceVolumeButton(button)
+    }
+
+    private func applyVoiceVolumeButton(_ button: VoiceVolumeButton) -> Bool {
         guard let mode = gesture.consumeVoiceChord(button, target: target) else { return false }
         if voice.selectTypelessMode(mode) {
             rmDebug("🎙 Typeless mode=\(mode.rawValue)")
@@ -115,7 +147,7 @@ final class VoiceCoordinator {
         for command in commands {
             switch command {
             case .beginCapture(let session):
-                if !demand.begin(session: session) {
+                if additionalRemotePresent || serviceID == 0 || !demand.begin(session: session, serviceID: serviceID) {
                     apply(voice.abort(reason: "无法启动遥控器语音采集服务"))
                 }
             case .endCapture(let session):
@@ -164,7 +196,7 @@ final class VoiceCoordinator {
             pollTimer = nil
             if deferredReturn {
                 deferredReturn = false
-                FixedKeyEmitter.tap(.enter)
+                FixedKeyEmitter.sendReturn()
             }
         } else if pollTimer == nil {
             let timer = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in
@@ -177,10 +209,11 @@ final class VoiceCoordinator {
 
     // The same tick is used by the live timer and deterministic adapter regressions.
     func poll() {
+        guard isAccessibilityGranted() else { abort(reason: "辅助功能权限已关闭"); return }
+        consumePendingVolume()
         // Finish any pending key-up even if capture has already stopped. Never let a timer from
         // the previous session release the following session's modifier.
         shortcut.poll(at: clock())
-        guard isAccessibilityGranted() else { abort(reason: "辅助功能权限已关闭"); return }
         guard target != .typeless || TypelessIntegration.isRunning else {
             // The recognizer can be unavailable while the remote still works. Stop its audio
             // session, but keep short/double-tap arbitration so the user can switch away from it.
@@ -198,10 +231,15 @@ final class VoiceCoordinator {
     }
 
     func abort(reason: String) {
+        _ = mediaFilter?.takeVolume(ending: true)
         _ = gesture.cancelAll()
         tapTimer?.invalidate()
         tapTimer = nil
         deferredReturn = false
+        // A full input teardown can be the last run-loop turn before sleep.
+        // Release in-flight Fn/Shift/Space or Command synchronously. Ordinary
+        // Siri-up still goes through the regular audio drain and 120 ms taps.
+        shortcut.shutdown()
         abortRecording(reason: reason)
     }
 
@@ -213,7 +251,6 @@ final class VoiceCoordinator {
 
     func shutdown() {
         abort(reason: "应用正在退出")
-        shortcut.shutdown()
         triggerKey.release()
         pollTimer?.invalidate()
         pollTimer = nil

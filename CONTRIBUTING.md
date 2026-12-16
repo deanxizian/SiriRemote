@@ -11,17 +11,30 @@ Run the portable checks before submitting a pull request:
 ```sh
 swift test --package-path SiriRemoteCore
 bash script/test_button_events.sh
+bash script/test_input_replay.sh
+bash script/test_config_store.sh
+bash script/test_uninstall_paths.sh
 bash script/test_voice_coordinator.sh
-(cd app && ./build.sh && ./SiriRemote --verify-config)
+./app/build.sh
 (cd mic && ./build-test.sh)
 (cd mic/captured && SIRIREMOTE_COMPILE_ONLY=1 ./build.sh)
 (cd mic/driver && SIRIREMOTE_COMPILE_ONLY=1 ./build.sh)
 (cd mic/router && SIRIREMOTE_COMPILE_ONLY=1 ./build.sh)
 ```
 
+`script/test_input_replay.sh` links the real HID and multitouch handlers against simulated
+interfaces and records output in memory. It covers partial discovery, shared digitizer access,
+surface replacement, missing lifts, stale callbacks, touch gates and cancellation during a hold.
+For hardware checks, use the verified installed `/Applications/SiriRemote.app` only.
+
 The App build links Apple's private `MultitouchSupport.framework`, so it must run on macOS. Hardware
 and permission behavior cannot be exercised in GitHub Actions and must be described in the pull
 request when tested locally.
+
+The configuration and uninstall fixtures use temporary directories. The latter runs only
+the unprivileged cleanup block with a synthetic home. Router tests replay synthesized records
+through the offline `--no-ring` path. Capture tests use an in-memory ring and a retained test
+object in place of the XPC peer. These checks never modify system Bluetooth settings.
 
 HAL tests load the bundle in-process with private user-only shared memory, including sanitized
 cold-attach, revoked-generation and sealed-drain regressions. Never point fixtures at production

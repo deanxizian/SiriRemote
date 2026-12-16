@@ -338,6 +338,7 @@ private struct TickedSlider: NSViewRepresentable {
         if slider.doubleValue != value { slider.doubleValue = value }
     }
 
+    @MainActor
     final class Coordinator: NSObject {
         var value: Binding<Double>
 

@@ -1,224 +1,180 @@
-//
-//  MediaKeyInterceptor.swift
-//  SiriRemote
-//
-//  Intercepts system media key events at HID level to reliably prevent default handling.
-//  Re-enables tap when disabled by timeout/sleep and on wake.
-//
-
 import Cocoa
-import ApplicationServices
 import CoreGraphics
+import IOKit.hidsystem
 
-class MediaKeyInterceptor {
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var wakeObserver: NSObjectProtocol?
-    /// Polls that the tap is still enabled — see the comment where it is created.
-    private var healthTimer: Timer?
-    private var reportedAccessibilityRevocation = false
-    private var suppression = MediaKeySuppressionPolicy<MediaKeyType>()
+/// Only exchange value snapshots with the tap. No calls back into HID, TCC, UI or
+/// VoiceCoordinator on the WindowServer's synchronous event path.
+final class MediaKeyFilter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buttons = FixedButtonHoldState()
+    private var suppression = MediaKeySuppressionPolicy<FixedRemoteButton>()
+    private var typelessHeld = false
+    private var pendingVolume: VoiceVolumeButton?
+    private var retired = false
 
-    var onMediaKey: ((MediaKeyType) -> Bool)?
-    var onVoiceVolumeButton: ((VoiceVolumeButton) -> Bool)?
-    var onAccessibilityRevoked: (() -> Void)?
-
-    enum MediaKeyType: Hashable {
-        case playPause, next, previous, volumeUp, volumeDown, mute
+    func update(_ state: FixedButtonHoldState) {
+        lock.withLock { buttons = state }
     }
+
+    func beginTypelessHold() {
+        lock.withLock {
+            pendingVolume = nil
+            typelessHeld = true
+        }
+    }
+
+    func takeVolume(ending: Bool = false) -> VoiceVolumeButton? {
+        lock.withLock {
+            if ending { typelessHeld = false }
+            defer { pendingVolume = nil }
+            return pendingVolume
+        }
+    }
+
+    func reset(retire: Bool = false) {
+        lock.withLock {
+            retired = retired || retire
+            buttons = FixedButtonHoldState()
+            suppression.reset()
+            typelessHeld = false
+            pendingVolume = nil
+        }
+    }
+
+    func shouldConsume(_ event: CGEvent, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        // NX_SYSDEFINED includes physical mouse button changes. Avoid even the
+        // NSEvent conversion when there is no remote media activity.
+        let active = lock.withLock {
+            !retired && (typelessHeld || suppression.hasSuppressedKeys
+                || buttons.suppressesNativeMedia(.volumeUp, at: now)
+                || buttons.suppressesNativeMedia(.volumeDown, at: now)
+                || buttons.suppressesNativeMedia(.playPause, at: now)
+                || buttons.suppressesNativeMedia(.mute, at: now))
+        }
+        guard active, let ns = NSEvent(cgEvent: event), ns.type == .systemDefined,
+              ns.subtype.rawValue == NX_SUBTYPE_AUX_CONTROL_BUTTONS else { return false }
+        let state = (ns.data1 >> 8) & 0xff
+        guard state == 0x0a || state == 0x0b else { return false }
+        let button: FixedRemoteButton
+        let volume: VoiceVolumeButton?
+        switch Int32((ns.data1 >> 16) & 0xffff) {
+        case NX_KEYTYPE_PLAY: button = .playPause; volume = nil
+        case NX_KEYTYPE_MUTE: button = .mute; volume = nil
+        case NX_KEYTYPE_SOUND_UP: button = .volumeUp; volume = .up
+        case NX_KEYTYPE_SOUND_DOWN: button = .volumeDown; volume = .down
+        default: return false
+        }
+        return lock.withLock {
+            guard !retired else { return false }
+            let chord = typelessHeld
+            let duplicate = buttons.suppressesNativeMedia(button, at: now)
+            return suppression.shouldSuppress(
+                button, isDown: state == 0x0a, isRepeat: ns.data1 & 1 != 0,
+                volumeButton: volume,
+                handleVoiceChord: { key in
+                    if chord { self.pendingVolume = key }
+                    return chord
+                },
+                isDuplicateRemotePress: { duplicate }
+            )
+        }
+    }
+}
+
+/// Only the worker services this Mach port. Main can enable or invalidate
+/// the port. Hold the filter strongly until the last callback has returned.
+private final class MediaTapWorker: @unchecked Sendable {
+    let tap: CFMachPort
+    let filter: MediaKeyFilter
+
+    init(tap: CFMachPort, filter: MediaKeyFilter) {
+        self.tap = tap
+        self.filter = filter
+    }
+
+    func run() {
+        withExtendedLifetime(filter) {
+            guard CFMachPortIsValid(tap),
+                  let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            else { CFMachPortInvalidate(tap); return }
+            let loop = CFRunLoopGetCurrent()
+            CFRunLoopAddSource(loop, source, .defaultMode)
+            while CFMachPortIsValid(tap) {
+                autoreleasepool { _ = CFRunLoopRunInMode(.defaultMode, 1, true) }
+            }
+            CFRunLoopRemoveSource(loop, source, .defaultMode)
+        }
+    }
+}
+
+@MainActor
+final class MediaKeyInterceptor {
+    let filter = MediaKeyFilter()
+    var onAccessibilityRevoked: (() -> Void)?
+    private var eventTap: CFMachPort?
+    private var healthTimer: Timer?
 
     func start() {
-        reportedAccessibilityRevocation = false
-        let eventMask: CGEventMask = 1 << 14 // NX_SYSDEFINED
-        
-        // HID-level tap intercepts media keys before the system handles them (more reliable than session tap).
-        guard let tap = CGEvent.tapCreate(
-            tap: .cghidEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: eventMask,
-            callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
-                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
-                let interceptor = Unmanaged<MediaKeyInterceptor>.fromOpaque(refcon).takeUnretainedValue()
-                return interceptor.handleEvent(proxy: proxy, type: type, event: event)
-            },
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
-            // tapCreate returns nil when the process is not trusted for Accessibility.
-            rmDebug("❌ MediaKeyInterceptor: CGEvent.tapCreate FAILED — check Accessibility permission")
-            if !AXIsProcessTrusted() {
-                reportAccessibilityRevocation()
-            }
-            return
+        guard healthTimer == nil else { return }
+        // SiriRemoteApp tears down the whole pipeline on sleep. Rebuild an
+        // invalidated tap at most once per tick without replacing the HID snapshot.
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.ensureEnabled() }
         }
-
-        eventTap = tap
-        runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-
-        if let source = runLoopSource {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            rmDebug("✅ MediaKeyInterceptor: event tap installed and enabled")
-        }
-
-        // The system can disable a tap at any time (slow callback, sleep/wake, user input) and the
-        // notification is not always delivered to our callback. Poll cheaply so the remote media
-        // buttons keep their fixed behavior after a timeout.
-        let health = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self = self, let tap = self.eventTap else { return }
-            guard AXIsProcessTrusted() else {
-                self.reportAccessibilityRevocation()
-                return
-            }
-            if !CGEvent.tapIsEnabled(tap: tap) {
-                rmDebug("⚠️ MediaKeyInterceptor: tap found disabled — re-enabling")
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
-        }
-        // .common, not the default mode: during run-loop tracking (an open menu-bar menu, a slider
-        // drag, a window resize) a default-mode timer does not fire, while the tap's own source and
-        // the HID devices keep running. That is precisely when this backstop is needed — a tap
-        // disabled during tracking would otherwise stay dead until tracking ended.
-        RunLoop.main.add(health, forMode: .common)
-        healthTimer = health
-        
-        // Re-enable tap after sleep/wake (system often disables taps during sleep).
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.reenableTap()
-        }
+        RunLoop.main.add(timer, forMode: .common)
+        healthTimer = timer
+        ensureEnabled()
     }
-    
-    func stop() {
-        suppression.reset()
-        healthTimer?.invalidate()
-        healthTimer = nil
-        if let obs = wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-            wakeObserver = nil
-        }
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        eventTap = nil
-        runLoopSource = nil
-    }
-    
-    /// Re-enable the event tap after it was disabled by timeout or sleep.
-    func reenableTap() {
+
+    private func ensureEnabled() {
         guard AXIsProcessTrusted() else {
-            reportAccessibilityRevocation()
+            onAccessibilityRevoked?()
             return
         }
-        guard let tap = eventTap else { return }
+        if let tap = eventTap, CFMachPortIsValid(tap) {
+            if !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
+            return
+        }
+        let snapshot = filter
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: CGEventMask(NX_SYSDEFINEDMASK),
+            callback: { _, type, event, refcon in
+                guard type.rawValue == NX_SYSDEFINED, let refcon else {
+                    return Unmanaged.passUnretained(event)
+                }
+                let filter = Unmanaged<MediaKeyFilter>.fromOpaque(refcon).takeUnretainedValue()
+                return filter.shouldConsume(event) ? nil : Unmanaged.passUnretained(event)
+            },
+            userInfo: Unmanaged.passUnretained(snapshot).toOpaque()
+        ) else {
+            rmDebug("❌ MediaKeyInterceptor: CGEvent.tapCreate FAILED — check Accessibility permission")
+            return
+        }
+        eventTap = tap
+        // The WindowServer waits for a filtering tap. Never service this one on
+        // the same run loop as permission dialogs, device discovery or rendering.
+        let worker = MediaTapWorker(tap: tap, filter: snapshot)
+        let thread = Thread { worker.run() }
+        thread.name = "com.deanxi.siriremote.media-event-tap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
         CGEvent.tapEnable(tap: tap, enable: true)
     }
-    
-    private func handleEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        // Re-enable tap when system disables it (timeout or user input); then consume the event.
-        // Logging here is safe: this branch is rare, unlike the per-event hot path below.
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            guard AXIsProcessTrusted() else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.reportAccessibilityRevocation()
-                }
-                return nil
-            }
-            rmDebug("🩺 TAP DISABLED by \(type == .tapDisabledByTimeout ? "timeout" : "userInput") — re-enabling")
-            reenableTap()
-            return nil
-        }
-        
-        // NX_SYSDEFINED = 14
-        guard type.rawValue == 14 else {
-            return Unmanaged.passUnretained(event)
-        }
 
-        // Get NSEvent to parse the media key
-        guard let nsEvent = NSEvent(cgEvent: event) else {
-            return Unmanaged.passUnretained(event)
+    func stop() {
+        healthTimer?.invalidate()
+        healthTimer = nil
+        filter.reset(retire: true)
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
-
-
-        // Check subtype 8 = media key event
-        guard nsEvent.subtype.rawValue == 8 else {
-            return Unmanaged.passUnretained(event)
-        }
-        
-        // Parse the key code from data1
-        let keyCode = Int32((nsEvent.data1 & 0xFFFF0000) >> 16)
-        let keyFlags = nsEvent.data1 & 0x0000FFFF
-        let keyState = (keyFlags & 0xFF00) >> 8
-        let isKeyDown = keyState == 0x0A
-        let isRepeat = keyFlags & 0x01 != 0
-
-        guard keyState == 0x0A || keyState == 0x0B else {
-            return Unmanaged.passUnretained(event)
-        }
-        
-        // Identify the media key
-        var mediaKey: MediaKeyType?
-        switch keyCode {
-        case NX_KEYTYPE_PLAY:
-            mediaKey = .playPause
-        case NX_KEYTYPE_NEXT, NX_KEYTYPE_FAST:
-            mediaKey = .next
-        case NX_KEYTYPE_PREVIOUS, NX_KEYTYPE_REWIND:
-            mediaKey = .previous
-        case NX_KEYTYPE_SOUND_UP:
-            mediaKey = .volumeUp
-        case NX_KEYTYPE_SOUND_DOWN:
-            mediaKey = .volumeDown
-        case NX_KEYTYPE_MUTE:
-            mediaKey = .mute
-        default:
-            break
-        }
-        
-        if let key = mediaKey {
-            let volumeButton: VoiceVolumeButton?
-            switch key {
-            case .volumeUp: volumeButton = .up
-            case .volumeDown: volumeButton = .down
-            default: volumeButton = nil
-            }
-            let voiceHandler = onVoiceVolumeButton
-            let mediaHandler = onMediaKey
-            let suppressed = suppression.shouldSuppress(
-                key, isDown: isKeyDown, isRepeat: isRepeat, volumeButton: volumeButton,
-                handleVoiceChord: { button in
-                    // NX events do not expose a reliable remote identity. Scope this fallback to
-                    // a physical Siri hold in Typeless, not all volume events or audio sessions.
-                    let consumed = voiceHandler?(button) ?? false
-                    if consumed { rmDebug("🎚 Typeless voice chord consumed system media key \(key)") }
-                    return consumed
-                },
-                isDuplicateRemotePress: { mediaHandler?(key) ?? false }
-            )
-            if key == .mute || key == .playPause {
-                rmDebug("🎛 NX \(key) down=\(isKeyDown) repeat=\(isRepeat) suppressed=\(suppressed)")
-            }
-            if suppressed { return nil }
-        }
-
-        return Unmanaged.passUnretained(event)
+        eventTap = nil
     }
 
-    private func reportAccessibilityRevocation() {
-        guard !reportedAccessibilityRevocation else { return }
-        reportedAccessibilityRevocation = true
-        rmDebug("🔐 MediaKeyInterceptor: Accessibility revoked — requesting emergency shutdown")
-        stop()
-        onAccessibilityRevoked?()
-    }
-    
     deinit {
-        stop()
+        healthTimer?.invalidate()
+        if let eventTap { CFMachPortInvalidate(eventTap) }
     }
 }

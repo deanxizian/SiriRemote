@@ -28,15 +28,44 @@ Typeless mode chords are a new SiriRemote implementation using the documented
 Fn + Left Shift / Fn + Space start their respective modes; plain Fn stops both. No Typeless code,
 assets, private preferences, or APIs are copied or accessed.
 
+## Input fixes adapted for 0.3.3
+
+The original derivation remains beta.8. The following targeted changes are based on
+[SiriRemoteForge beta.14](https://github.com/HOLODATA-COM/SiriRemoteForge/tree/32ead8e50a104cc879666a9be3427804fcb46f4c)
+under GPL-3.0-only.
+
+- [Touch recovery](https://github.com/HOLODATA-COM/SiriRemoteForge/commit/da415280777968bc6c75e93a7e7cbd66f4a9a4f8)
+  informed `app/TouchHandler.swift` and `app/MultitouchSupport.h`. SiriRemote tracks a single
+  selected surface and rejects old registrations and queued actions across restart.
+- [Independent device discovery](https://github.com/HOLODATA-COM/SiriRemoteForge/pull/18)
+  and [shared digitizer access](https://github.com/HOLODATA-COM/SiriRemoteForge/pull/20)
+  informed `app/RemoteDetector.swift` and `app/RemoteInputHandler.swift`.
+- [Local input coexistence](https://github.com/HOLODATA-COM/SiriRemoteForge/pull/22)
+  provided the basis of `app/RemoteEventSource.swift` and the worker in
+  `app/MediaKeyInterceptor.swift`. SiriRemote creates independent event sources and preserves
+  its full-hold suppression and Typeless chord policy.
+- `script/input_replay/` and `script/test_input_replay.sh` adapt the C stand-ins and touch frame
+  builders from Forge's `app/tests/hid`, `app/tests/ring` and `app/tests/TouchReplay.swift`.
+  The assertions, output adapters and lifecycle cases target SiriRemote's fixed controls.
+
+## Local audit fixes in 0.3.3
+
+SiriRemote adds the App-originated lease heartbeat, HID registry ID propagation, single-stream
+validation in `mic/router/RemoteVoiceSource.swift` and `VoiceStreamGuard.swift`, session and
+logging policies in `mic/captured/`, file recovery and safe per-user cleanup. Connection lifetime
+events follow the [Bluetooth Core Specification, Vol 4 Part E](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-62/out/en/host-controller-interface/host-controller-interface-functional-specification.html).
+The build excludes two unused mirror-device helpers from the active HAL configuration. The
+vendored BlackHole source and shared memory layout are unchanged.
+
 ## File-level record
 
 | Files | Origin | Changes in SiriRemote |
 | --- | --- | --- |
 | `app/RemoteDetector.swift` | Forge `781a738`; HyperVibe lineage | Restricted to VID `0x004C` / PID `0x0315`, one physical remote, multi-interface lifetime and second-remote notice. |
 | `app/RemoteInputHandler.swift`, `AppSwitcherKeyLatch.swift` | Forge `781a738`; HyperVibe HID foundation; fixed integration new | Retains safe HID opening, edge deduplication, passive Siri-hold capture and touch guard. Ordinary buttons use a fixed layout; TV owns a paired Command down/up lifetime with left/right navigation and teardown release. Physical centre is Return, while surface tap remains a touch-gated mouse click. Typeless Siri + volume presses are consumed as per-press mode choices before media output. |
-| `app/FixedKeyEmitter.swift` | Extracted and reduced from Forge/HyperVibe key emission | Typed emitter for the fixed Return, Delete, arrow and lock-screen actions; string shortcut parsing and arbitrary mappings were removed. |
+| `app/FixedKeyEmitter.swift` | Extracted and reduced from Forge/HyperVibe key emission | Emits Return, lock-screen and the two release-only media taps. Repeating keys are handled by HeldButtonEmitter. |
 | `app/TouchHandler.swift`, `CursorController.swift`, `MultitouchSupport.h` | Forge `781a738`; HyperVibe `1e7746a` lineage | Retains touch, pointer acceleration, subpixel movement, multi-display edges, two-finger and circular scrolling; adds independent runtime gates and teardown. |
-| `app/MediaController.swift`, `MediaKeyInterceptor.swift`, `MenuBarManager.swift` | Forge `781a738`; HyperVibe lineage | Reduced to the fixed controls and simplified SiriRemote menu. Media interception routes volume chords before whole-hold HID duplicate checks and owns suppressed repeat/up edges via the new Core policy; returns borrowed Quartz events without retaining them. |
+| `app/MediaKeyInterceptor.swift`, `app/MenuBarManager.swift` | Forge `781a738`; HyperVibe lineage | Reduced to the fixed controls and simplified SiriRemote menu. Media interception routes volume chords before whole-hold HID duplicate checks and owns suppressed repeat/up edges via the new Core policy; returns borrowed Quartz events without retaining them. |
 | `SiriRemoteCore/Sources/**` | Forge `781a738`, substantially reduced | Provides the settings schema, independent touch gates, held-input safety, permission recovery, multi-interface aggregation and remote-voice state machines. Generic mapping, shortcut and ordinary-button gesture types were removed. |
 | `SiriRemoteCore/.../FixedButtonHoldState.swift`, `HeldButtonOutput.swift` and related tests | New implementation | Explicit behavior for all 12 ordinary buttons: release-only toggles/Return, system-timed repeat-downs within one held down/up pair, no catch-up bursts, context-bound cancellation and whole-hold native media suppression. App uses one on-demand timer; no idle repeat polling. Teardown cancels release actions. |
 | `app/HeldButtonEmitter.swift`, `script/test_button_events.*` | New implementation | Held keyboard/volume event encoding with Quartz/AppKit or NX autorepeat flags. Platform regression checks construct production events without posting them. |
@@ -50,7 +79,7 @@ assets, private preferences, or APIs are copied or accessed.
 | `mic/OpusVoiceDecoder.swift`, `mic/router/PklgTailReader.swift`, `VoiceFrameParser.swift` | Forge `781a738` | Retains PacketLogger tailing, ACL/L2CAP/ATT validation, dynamic voice handle and Opus decoding; cloud transcription and monitor playback removed. |
 | `mic/router/SiriRemoteMicRouter.swift`, `SiriRemoteMicRingWriter.*` | Forge `781a738`, rewritten | Session-only decoder process and mono-to-stereo writer for the new shared ABI. |
 | `mic/captured/srm_captured.c`, `srm_runtime_directory.*` | Forge `781a738`, adapted; runtime policy/tests new | Fixed PacketLogger workflow, protected root-owned Apple-signed snapshot and restrictive capture-file permissions. Authenticated connection-owned leases replace PID-based Darwin demand; revoke audio before asynchronous SIGTERM/reaping, with bounded SIGKILL escalation. Startup prepares silent PCM before serving input clients. |
-| `mic/driver/SiriRemoteMic.c`, `SiriRemoteMic.config.h`, `SiriRemoteMicShared.h` | Forge `781a738`; BlackHole basis | Independent identifiers; stereo ABI v2; generation-token and heartbeat-gated single producer; sealed final-frame drain; no fallback ring. Multi-client reads are idempotent; cold attachment retries only on a control queue. Sanitized in-process lifecycle tests complement contract and paced I/O simulations. |
+| `mic/driver/SiriRemoteMic.c`, `SiriRemoteMic.config.h`, `SiriRemoteMicShared.h` | Forge `781a738`; BlackHole basis | Independent identifiers; stereo ABI v2; generation-token and heartbeat-gated single producer; sealed final-frame drain; no fallback ring. Multi-client reads are idempotent; cold attachment retries only on a control queue. The 0.3.3 fork removes unadvertised box, mirror, pitch and output paths and shares one object-list implementation. The vendor reference remains unchanged. Sanitized in-process lifecycle tests complement contract and paced I/O simulations. |
 | `app/create_app_bundle.sh`, `script/build_and_run.sh`, `dist/**`, component build scripts | Forge build layout, substantially rewritten | Unified stable Developer ID signing, fail-closed signing, own-component-only package scripts, payload/signature audit, exact HCI preference restoration, root-only randomized rollback storage, pre-activation rollback validation, kernel process identity checks and a bounded native CoreAudio watchdog. |
 | `app/CaptureService.swift`, `dist/capture-service.sh`, `mic/captured/com.deanxi.siriremote.capture.plist`; packaging, readiness and service tests | Forge daemon identity; SMAppService integration and migration new | Embeds the stable-signed Capture executable and BundleProgram plist in the App. Fixed installer entry points register/unregister via SMAppService, wait for shutdown, preserve disabled registrations and remove only this product's legacy files. App-only updates reuse protected rollback without touching HAL/CoreAudio; legacy bootstrap retries remain solely for rollback. IPC identity and audio behavior are unchanged. |
 

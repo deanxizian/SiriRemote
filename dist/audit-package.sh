@@ -3,15 +3,14 @@ set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 
 ROOT="$PWD"
-VERSION="${1:-0.3.2}"
+source script/build_settings.sh
+VERSION="${1:-$SOURCE_VERSION}"
 OUTPUT_NAME="${SIRIREMOTE_PACKAGE_OUTPUT_NAME:-out}"
 [[ "$OUTPUT_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || exit 2
 FULL_PKG="$ROOT/dist/$OUTPUT_NAME/SiriRemote-$VERSION-Full-Setup.pkg"
 UNINSTALL_PKG="$ROOT/dist/$OUTPUT_NAME/SiriRemote-$VERSION-Complete-Uninstall.pkg"
 CHECKSUM_FILE="$ROOT/dist/$OUTPUT_NAME/SiriRemote-$VERSION-SHA256SUMS.txt"
 EXPECTED_TEAM="96M7FW2XLU"
-EXPECTED_AUTHORITY="Developer ID Application: ZIAN XI (96M7FW2XLU)"
-EXPECTED_INSTALLER_AUTHORITY="Developer ID Installer: ZIAN XI (96M7FW2XLU)"
 
 [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || {
     echo "usage: dist/audit-package.sh [numeric-version]" >&2
@@ -52,6 +51,19 @@ for required in "$APP" "$DRIVER" "$CAPTURE" "$ROUTER" "$LAUNCHD" \
 done
 [ ! -e "$PAYLOAD/Library/LaunchDaemons/com.deanxi.siriremote.capture.plist" ]
 [ ! -e "$SUPPORT/SiriRemoteCapture" ]
+# The build user can read a mode-0700 plist even though SMAppService cannot
+# read it once PackageKit changes the owner to root. Check the extracted modes.
+while IFS= read -r -d '' item; do
+    case "$item" in
+        "$APP/Contents/MacOS/SiriRemote"|"$CAPTURE"|"$ROUTER"|"$DRIVER/Contents/MacOS/SiriRemoteAudio")
+            expected_mode=755 ;;
+        *) if [ -d "$item" ]; then expected_mode=755; else expected_mode=644; fi ;;
+    esac
+    if [ -L "$item" ] || [ "$(/usr/bin/stat -f %Lp "$item")" != "$expected_mode" ]; then
+        echo "invalid payload mode for $item (expected $expected_mode)" >&2
+        exit 1
+    fi
+done < <(/usr/bin/find "$PAYLOAD" -mindepth 1 -print0)
 /usr/bin/cmp "$ROOT/dist/capture-service.sh" "$AUDIT_DIR/full/Scripts/capture-service.sh"
 /usr/bin/cmp "$ROOT/dist/capture-service.sh" "$AUDIT_DIR/uninstall/Scripts/capture-service.sh"
 
@@ -136,7 +148,7 @@ assert_signature() {
     details="$(/usr/bin/codesign -d --verbose=4 "$target" 2>&1)"
     echo "$details" | /usr/bin/grep -Fq "Identifier=$identifier"
     echo "$details" | /usr/bin/grep -Fq "TeamIdentifier=$EXPECTED_TEAM"
-    echo "$details" | /usr/bin/grep -Fq "Authority=$EXPECTED_AUTHORITY"
+    echo "$details" | /usr/bin/grep -Fq "Authority=$STABLE_SIGN_IDENTITY"
     echo "$details" | /usr/bin/grep -Fq 'Timestamp='
     if echo "$details" | /usr/bin/grep -Eq 'Signature=adhoc|flags=.*adhoc'; then
         echo "ad-hoc signature found: $target" >&2
@@ -224,7 +236,7 @@ for package in "$FULL_PKG" "$UNINSTALL_PKG"; do
         "Status: signed by a developer certificate issued by Apple for distribution" \
         "$signature_output"
     /usr/bin/grep -Fq "Signed with a trusted timestamp" "$signature_output"
-    /usr/bin/grep -Fq "$EXPECTED_INSTALLER_AUTHORITY" "$signature_output"
+    /usr/bin/grep -Fq "$STABLE_INSTALLER_IDENTITY" "$signature_output"
 done
 
 CHECKSUM_DIR="$(/usr/bin/dirname "$CHECKSUM_FILE")"

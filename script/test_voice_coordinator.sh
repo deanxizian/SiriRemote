@@ -16,6 +16,9 @@ trap cleanup EXIT
     "$ROOT_DIR/SiriRemoteCore/Sources/SiriRemoteCore/VoiceTarget.swift" \
     "$ROOT_DIR/SiriRemoteCore/Sources/SiriRemoteCore/VoiceKeyLatch.swift" \
     "$ROOT_DIR/SiriRemoteCore/Sources/SiriRemoteCore/VoiceShortcutController.swift" \
+    "$ROOT_DIR/SiriRemoteCore/Sources/SiriRemoteCore/InputPolicies.swift" \
+    "$ROOT_DIR/SiriRemoteCore/Sources/SiriRemoteCore/FixedButtonHoldState.swift" \
+    "$ROOT_DIR/app/MediaKeyInterceptor.swift" \
     "$ROOT_DIR/app/VoiceCoordinator.swift" \
     "$ROOT_DIR/script/test_voice_coordinator.swift" \
     -o "$TEST_WORK/VoiceCoordinatorTests"

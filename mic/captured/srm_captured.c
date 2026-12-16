@@ -32,6 +32,7 @@
 
 #include "SiriRemoteCaptureIPC.h"
 #include "srm_audio_owner.h"
+#include "srm_client_lease.h"
 #include "srm_runtime_directory.h"
 
 extern char **environ;
@@ -110,12 +111,6 @@ static pid_t spawn_child(const char *path, char *const argv[])
         return -1;
     }
     return pid;
-}
-
-static void spawn_and_wait(const char *path, char *const argv[])
-{
-    pid_t pid = spawn_child(path, argv);
-    if (pid > 0) waitpid(pid, NULL, 0);
 }
 
 static int spawn_and_wait_checked(const char *path, char *const argv[])
@@ -391,26 +386,61 @@ static pid_t spawn_packetlogger(char *const argv[])
 
 
 
-// Enable the Bluetooth HCI debug traces PacketLogger needs to see the remote's voice notifications
-// (RawAudioTrace) and defeat the profile-required wall (HCISkipAuth). These reset on reboot, so the
-// daemon re-asserts them; SIGUSR1 (-30) makes bluetoothd reload debug config WITHOUT disconnecting.
-static void ensure_hci_traces(void)
+// A session .pklg is written by PacketLogger itself. It does not require us
+// to opt the entire system into continuous file logging. Undo the previous
+// default only when the installer's original snapshot allows it.
+static int should_disable_file_traces(CFPropertyListRef baseline, int originally_absent)
+{
+    if (originally_absent) return 1;
+    if (!baseline || CFGetTypeID(baseline) != CFDictionaryGetTypeID()) return 0;
+    CFTypeRef flag = CFDictionaryGetValue((CFDictionaryRef)baseline, CFSTR("HCIFileTraces"));
+    if (!flag || CFEqual(flag, kCFBooleanFalse) || CFEqual(flag, CFSTR("0"))) return 1;
+    int value = 1;
+    return CFGetTypeID(flag) == CFNumberGetTypeID() &&
+           CFNumberGetValue((CFNumberRef)flag, kCFNumberIntType, &value) && value == 0;
+}
+
+static int may_disable_file_traces(void)
+{
+    if (secure_root_owned_path(SUPPORT_DIR "/preinstall-HCITraces.absent", 0)) return 1;
+    const char *path = SUPPORT_DIR "/preinstall-HCITraces.plist";
+    if (!secure_root_owned_path(path, 0)) return 0;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    if (!url) return 0;
+    CFReadStreamRef stream = CFReadStreamCreateWithFile(NULL, url);
+    CFRelease(url);
+    if (!stream) return 0;
+    CFPropertyListRef baseline = NULL;
+    if (CFReadStreamOpen(stream)) {
+        baseline = CFPropertyListCreateWithStream(NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+        CFReadStreamClose(stream);
+    }
+    CFRelease(stream);
+    int disable = should_disable_file_traces(baseline, 0);
+    if (baseline) CFRelease(baseline);
+    return disable;
+}
+
+static int ensure_hci_traces(void)
 {
     char *dargs[] = {
-        "defaults", "write", BT_DEBUG_DOMAIN, "HCITraces", "-dict",
+        "defaults", "write", BT_DEBUG_DOMAIN, "HCITraces", "-dict-add",
         "StackDebugEnabled", "-bool", "true",
         "HCILiveTraces",     "-bool", "true",
-        "HCIFileTraces",     "-bool", "true",
         "RawAudioTrace",     "-bool", "true",
         "HIDTrace",          "-bool", "true",
         "HCISkipAuth",       "-bool", "true",
+        // With a pre-existing opt-in (or missing backup), omit the key entirely.
+        may_disable_file_traces() ? "HCIFileTraces" : NULL, "-bool", "false",
         NULL
     };
-    spawn_and_wait("/usr/bin/defaults", dargs);
+    if (!spawn_and_wait_checked("/usr/bin/defaults", dargs)) return 0;
     char *kargs[] = { "killall", "-30", "bluetoothd", NULL };
-    spawn_and_wait("/usr/bin/killall", kargs);
+    if (!spawn_and_wait_checked("/usr/bin/killall", kargs)) return 0;
     g_hci_ready = 1;
-    logmsg("HCI debug traces asserted");
+    logmsg("live Bluetooth tracing configured");
+    return 1;
 }
 
 // PacketLogger's first launch after boot can spend several seconds loading frameworks. Pay that
@@ -448,7 +478,8 @@ typedef enum { PipelineIdle, PipelinePreparing, PipelineCapturing, PipelineStopp
 static PipelinePhase g_phase;
 static SRMSharedMemory *g_audio;
 static xpc_connection_t g_owner;
-static uint64_t g_owner_session, g_pipeline_generation;
+static SRMClientLease g_lease;
+static uint64_t g_pipeline_generation;
 static _Atomic uint64_t g_operation_epoch;
 static dispatch_queue_t g_work_queue;
 static dispatch_source_t g_clock;
@@ -467,7 +498,7 @@ static void drop_owner(void)
 {
     if (g_owner) xpc_release(g_owner);
     g_owner = NULL;
-    g_owner_session = 0;
+    g_lease = (SRMClientLease){0};
 }
 static void stop_pipeline(void)
 {
@@ -483,6 +514,27 @@ static void stop_pipeline(void)
     }
     update_clock();
 }
+// The HAL's half-second producer lease and the App lease are distinct.
+// Never publish a HAL deadline later than either one.
+static int check_owner_lease(int publish)
+{
+    if (!g_owner) return 0;
+    uint64_t now = mach_absolute_time();
+    uint64_t remaining = srm_client_remaining(g_lease, mach_continuous_time(), g_ticks_per_second);
+    if (!remaining) {
+        logmsg("App heartbeat expired; revoking capture");
+        drop_owner();
+        stop_pipeline();
+        return 0;
+    }
+    if (publish && (g_phase == PipelinePreparing || g_phase == PipelineCapturing)) {
+        uint64_t limit = g_ticks_per_second / 2;
+        atomic_store_explicit(&g_audio->leaseExpiresAt,
+                              now + (remaining < limit ? remaining : limit), memory_order_release);
+    }
+    return 1;
+}
+
 static void reap_child(pid_t *child)
 {
     if (*child <= 0) return;
@@ -493,6 +545,7 @@ static void reap_child(pid_t *child)
 static void clock_tick(void)
 {
     uint64_t now = mach_absolute_time();
+    (void)check_owner_lease(1);
     pid_t old_router = g_router, old_packetlogger = g_packetlogger;
     // Do not steal worker-owned validation/prewarm children from their waitpid.
     reap_child(&g_router);
@@ -519,8 +572,10 @@ static void clock_tick(void)
         if (stat(PKLG_PATH, &info) == 0 && info.st_size > 0) {
             char generation[32];
             snprintf(generation, sizeof generation, "%llu", (unsigned long long)g_pipeline_generation);
+            char service[32];
+            snprintf(service, sizeof service, "%llu", (unsigned long long)g_lease.service);
             char *args[] = { "SiriRemoteAudioRouter", "--pklg", PKLG_PATH,
-                             "--generation", generation, NULL };
+                             "--generation", generation, "--remote-service", service, NULL };
             g_router = spawn_child(ROUTER_PATH, args);
             if (g_router > 0) {
                 g_phase = PipelineCapturing;
@@ -534,9 +589,6 @@ static void clock_tick(void)
             stop_pipeline();
         }
     }
-    if (g_owner && (g_phase == PipelinePreparing || g_phase == PipelineCapturing))
-        atomic_store_explicit(&g_audio->leaseExpiresAt, now + g_ticks_per_second / 2,
-                              memory_order_release);
     if (!g_owner && g_phase == PipelineIdle && !g_work_busy) update_clock();
 }
 static void reconcile_pipeline(void)
@@ -554,7 +606,7 @@ static void reconcile_pipeline(void)
     // Expensive validation and child waits never block the control/XPC queue.
     dispatch_async(g_work_queue, ^{
         int valid = packetlogger_available();
-        if (valid && !g_hci_ready) ensure_hci_traces();
+        if (valid && !g_hci_ready) valid = ensure_hci_traces();
         if (valid) valid = packetlogger_snapshot_is_trusted(PACKETLOGGER_APP);
         dispatch_async(dispatch_get_main_queue(), ^{
             g_work_busy = 0;
@@ -566,9 +618,9 @@ static void reconcile_pipeline(void)
                 stop_pipeline();
                 return;
             }
+            if (!check_owner_lease(0)) return;
             g_pipeline_generation = srm_audio_begin(g_audio);
-            atomic_store_explicit(&g_audio->leaseExpiresAt,
-                                  mach_absolute_time() + g_ticks_per_second / 2, memory_order_release);
+            if (!check_owner_lease(1)) return;
             unlink(PKLG_PATH);
             // The worker just authenticated this immutable, root-owned snapshot.
             char *args[] = { "packetlogger", "convert", "-o", PKLG_PATH, NULL };
@@ -579,12 +631,14 @@ static void reconcile_pipeline(void)
 }
 static void reply_snapshot(xpc_connection_t peer, xpc_object_t request, int accepted)
 {
+    if (!peer || !request) return;
     xpc_object_t reply = xpc_dictionary_create_reply(request);
     if (!reply) return;
     xpc_dictionary_set_bool(reply, "accepted", accepted);
-    xpc_dictionary_set_uint64(reply, "session", peer == g_owner ? g_owner_session : 0);
-    if (accepted) {
-        xpc_dictionary_set_bool(reply, "available", g_owner == peer &&
+    const int owns = g_owner && peer == g_owner;
+    xpc_dictionary_set_uint64(reply, "session", owns ? g_lease.session : 0);
+    if (accepted && owns) {
+        xpc_dictionary_set_bool(reply, "available",
                                 g_phase != PipelineStopping && g_phase != PipelineIdle);
         xpc_dictionary_set_uint64(reply, "generation",
                                  atomic_load_explicit(&g_audio->generation, memory_order_acquire));
@@ -614,26 +668,42 @@ static void accept_peer(xpc_connection_t peer)
         const char *operation = xpc_dictionary_get_string(message, "operation");
         if (!operation) { reply_snapshot(peer, message, 0); return; }
         int snapshot = strcmp(operation, "snapshot") == 0;
-        // Cache only diagnostic access. Every mutation authenticates its actual message sender.
+        // Cache only read-only diagnostics. Heartbeats and all other mutations
+        // authenticate the actual message sender, even on an established peer.
         if ((!authenticated || !snapshot) && !srm_message_is_authorized(message, SRM_APP_REQUIREMENT)) {
             reply_snapshot(peer, message, 0);
             return;
         }
         authenticated = 1;
         uint64_t session = xpc_dictionary_get_uint64(message, "session");
+        (void)check_owner_lease(0);
+        // A sessionless CLI health check needs only the authenticated reply.
+        // Cached diagnostics cannot fall through to a state-changing operation.
+        if (snapshot) {
+            reply_snapshot(peer, message, !session || (g_owner == peer && session == g_lease.session));
+            return;
+        }
+        uint64_t issued = xpc_dictionary_get_uint64(message, "issuedAt");
+        uint64_t now = mach_continuous_time();
         int accepted = 1;
         if (strcmp(operation, "begin") == 0) {
-            if (!session || (g_owner && g_owner != peer)) accepted = 0;
+            SRMClientLease next = {session, xpc_dictionary_get_uint64(message, "remoteService"), issued};
+            if (g_terminating || (g_owner && (g_owner != peer || session == g_lease.session)) ||
+                !srm_client_remaining(next, now, g_ticks_per_second)) accepted = 0;
             else {
-                if (g_owner && session != g_owner_session) stop_pipeline();
+                if (g_owner) stop_pipeline();
                 if (!g_owner) { g_owner = peer; xpc_retain(peer); }
-                g_owner_session = session;
+                g_lease = next;
+                update_clock();
                 reconcile_pipeline();
             }
+        } else if (strcmp(operation, "heartbeat") == 0) {
+            accepted = srm_client_renew(&g_lease, g_owner == peer, session,
+                                        issued, now, g_ticks_per_second);
         } else if (strcmp(operation, "end") == 0) {
-            if (g_owner == peer && session == g_owner_session) { drop_owner(); stop_pipeline(); }
+            if (g_owner == peer && session == g_lease.session) { drop_owner(); stop_pipeline(); }
         } else if (strcmp(operation, "seal") == 0) {
-            if (g_owner == peer && session == g_owner_session) {
+            if (g_owner == peer && session == g_lease.session) {
                 uint64_t end = xpc_dictionary_get_uint64(message, "endFrame");
                 uint64_t written = atomic_load_explicit(&g_audio->writeIndex, memory_order_acquire);
                 uint64_t previous = atomic_load_explicit(&g_audio->playbackEndFrame, memory_order_acquire);
@@ -641,7 +711,7 @@ static void accept_peer(xpc_connection_t peer)
                 if (end > previous) end = previous;
                 atomic_store_explicit(&g_audio->playbackEndFrame, end, memory_order_release);
             } else accepted = 0;
-        } else if (!snapshot) accepted = 0;
+        } else accepted = 0;
         reply_snapshot(peer, message, accepted);
     });
     xpc_connection_resume(peer);
@@ -698,7 +768,7 @@ int main(void)
     g_work_busy = 1;
     update_clock();
     dispatch_async(g_work_queue, ^{
-        if (packetlogger_available()) { ensure_hci_traces(); prewarm_packetlogger(); }
+        if (packetlogger_available() && ensure_hci_traces()) prewarm_packetlogger();
         dispatch_async(dispatch_get_main_queue(), ^{
             g_work_busy = 0;
             if (g_phase == PipelineStopping) return;

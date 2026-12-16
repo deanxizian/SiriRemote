@@ -10,31 +10,33 @@ import CoreGraphics
 import QuartzCore
 import AppKit
 import Darwin
+import IOKit.hid
 
-/// Single-finger trackpad swipe directions (detected here, dispatched to the config as `swipe.<dir>`).
-enum SwipeDirection: String, CaseIterable {
-    case up, down, left, right
-}
+// The private framework can finish a callback after unregister, even if the
+// next registration reuses the same MTDevice pointer. The opaque context is a
+// token, never an unretained Swift object. This App owns one remote at a time.
+private final class TouchCallbackRoute: @unchecked Sendable {
+    static let shared = TouchCallbackRoute()
+    private let lock = NSLock()
+    private weak var handler: TouchHandler?
+    private var token: UInt = 0
 
-/// Serialises the shared gesture state across several remote touch surfaces. A positive frame from
-/// either remote takes ownership immediately; a stale zero-touch frame from the previous remote
-/// cannot end the new remote's gesture.
-struct ActiveTouchDeviceTracker<Key: Hashable> {
-    private(set) var active: Key?
-
-    mutating func beginOrContinue(_ key: Key) -> Bool {
-        let switched = active != nil && active != key
-        active = key
-        return switched
+    func register(_ owner: TouchHandler) -> UInt {
+        lock.withLock {
+            token &+= 1
+            if token == 0 { token = 1 }
+            handler = owner
+            return token
+        }
     }
 
-    mutating func endIfActive(_ key: Key) -> Bool {
-        guard active == key else { return false }
-        active = nil
-        return true
+    func resolve(_ value: UInt) -> TouchHandler? {
+        lock.withLock { value == token ? handler : nil }
     }
 
-    mutating func reset() { active = nil }
+    func unregister(_ value: UInt) {
+        lock.withLock { if value == token { handler = nil } }
+    }
 }
 
 private func touchCallback(device: MTDevice?,
@@ -44,9 +46,10 @@ private func touchCallback(device: MTDevice?,
                            frame: Int,
                            refcon: UnsafeMutableRawPointer?) {
     guard let refcon = refcon else { return }
-    let handler = Unmanaged<TouchHandler>.fromOpaque(refcon).takeUnretainedValue()
-    handler.handleTouches(device: device, touches: touches,
-                          count: numTouches, timestamp: timestamp)
+    let token = UInt(bitPattern: refcon)
+    TouchCallbackRoute.shared.resolve(token)?.handleTouches(
+        device: device, registration: token, touches: touches, count: numTouches
+    )
 }
 
 class TouchHandler {
@@ -69,115 +72,78 @@ class TouchHandler {
     }
     
     private let cursorController: CursorController
-    private var devices: [UInt64: MTDevice] = [:]
-    private var activeTouchDevice = ActiveTouchDeviceTracker<UInt64>()
-    private let touchStateLock = NSLock()
-
-    /// Sensor surface in 0.01 mm units, for anything that needs to draw the pad at true scale.
-    var surfaceDimensions: CGSize? {
-        guard let dev = devices.values.first else { return nil }
-        var w: Int32 = 0, h: Int32 = 0
-        MTDeviceGetSensorSurfaceDimensions(dev, &w, &h)
-        guard w > 0, h > 0 else { return nil }
-        return CGSize(width: Int(w), height: Int(h))
-    }
+    // Device lifetime is main-thread only. The MT callback and settings share one lock.
+    private var selectedRemote: String?
+    private var device: MTDevice?
     private var reconnectTimer: Timer?
-    private var fastReconnectTimer: Timer?
-    private var wakeObserver: NSObjectProtocol?
-    private var running = false
-    
-    var scrollScale: CGFloat = 150.0
-    
+    private var retry: DispatchWorkItem?
+    private let touchStateLock = NSLock()
+    private var registration: UInt = 0
+    private var activeHandle: ObjectIdentifier?
+    private var outputGeneration: UInt64 = 0
+    private var lastSingleTouch: (finger: Int32, path: Int32, wasMake: Bool)?
+    private var glassButtons: Set<String> = []
+    private var guardUntil: TimeInterval = 0
+
     private var lastTouchPosition: CGPoint?
     private var lastTouchCount = 0
     private var lastTouchTime: UInt64 = 0
     private var touchStartTime: UInt64 = 0
     private var touchStartPosition: CGPoint = .zero
+    private var maxTapTravel: CGFloat = 0
 
-    /// Runtime gate for pointer/tap/drag/swipe/two-finger behavior. Access is serialized with the
-    /// same lock as contact frames; circular scrolling remains governed by its own config switch.
-    private var touchInputEnabled = true
+    // Read and replace one configuration snapshot under the frame lock.
+    private var settings = Config.Settings.default
+    private var circularConfig: CircularScrollConfig { settings.circularScroll }
 
-    func setTouchEnabled(_ enabled: Bool) {
+    func apply(_ updated: Config.Settings) {
         touchStateLock.lock()
         defer { touchStateLock.unlock() }
-        guard touchInputEnabled != enabled else { return }
-        touchInputEnabled = enabled
-        resetTouchSessionWithoutAction()
-        activeTouchDevice.reset()
-    }
-    
-    private let cursorScale: CGFloat = 500.0
-    /// Cursor speed multiplier (config: settings.cursorSpeed). Lower = less sensitive.
-    var cursorSpeed: CGFloat = 1.0
-    /// Velocity-based pointer acceleration (config: settings.accel*). A gain layered on top of
-    /// cursorSpeed: below `accelLowSpeed` (slow, deliberate motion) the multiplier is `accelMin`
-    /// for precision; above `accelHighSpeed` (a quick flick) it caps at `accelMax` for reach;
-    /// smoothstep in between. Thresholds are in the SAME normalized units as the per-frame delta
-    /// magnitude (hypot(dx,dy)); the jitter deadzone is ~0.006, so the defaults sit between a slow
-    /// deliberate drag (~0.008) and a quick flick (~0.06), with the multiplier ≈1.0 at typical
-    /// medium move speed (~0.025) so mid-speed feel matches the old linear behavior.
-    var accelMin: CGFloat = 0.4
-    var accelMax: CGFloat = 2.6
-    var accelLowSpeed: CGFloat = 0.008
-    var accelHighSpeed: CGFloat = 0.06
-    /// Bends the normalised smoothstep ramp. Kept separate from the gain/speed scales so it can be
-    /// linked to circular scroll without mixing pointer delta/frame with ring radians/frame.
-    var accelCurve: CGFloat = 1.0
-    /// Per-frame jitter deadzone (config: settings.cursorDeadzone). Movement below this
-    /// (normalized) is ignored so resting/pressing a finger doesn't drift the cursor.
-    var cursorDeadzone: CGFloat = 0.006
-    /// Circular-scroll (iPod wheel) config; all params are config-tunable and hot-reloadable.
-    private(set) var circularConfig: CircularScrollConfig = .default {
-        didSet { circularDetector.update(config: circularConfig) }
+        if settings.touchEnabled != updated.touchEnabled
+            || circularConfig.enabled != updated.circularScroll.enabled {
+            invalidateContact()
+        }
+        settings = updated
+        circularDetector.update(config: updated.circularScroll)
     }
 
-    func setCircularConfig(_ config: CircularScrollConfig) {
+    func physicalButton(_ name: String, pressed: Bool) {
+        guard ["ringUp", "ringDown", "ringLeft", "ringRight", "select"].contains(name) else { return }
         touchStateLock.lock()
         defer { touchStateLock.unlock() }
-        let wasEnabled = circularConfig.enabled
-        circularConfig = config
-        if wasEnabled && !config.enabled {
-            resetTouchSessionWithoutAction()
-            activeTouchDevice.reset()
+        if pressed {
+            glassButtons.insert(name)
+            guardUntil = CACurrentMediaTime() + 0.2
+            invalidateContact()
+        } else {
+            glassButtons.remove(name)
         }
     }
 
+    func resetPhysicalButtons() {
+        touchStateLock.lock()
+        defer { touchStateLock.unlock() }
+        glassButtons.removeAll()
+        guardUntil = 0
+        invalidateContact()
+    }
+
+    private let cursorScale: CGFloat = 500.0
     private var featurePolicy: TouchFeaturePolicy {
         TouchFeaturePolicy(
-            touchEnabled: touchInputEnabled,
+            touchEnabled: settings.touchEnabled,
             circularScrollEnabled: circularConfig.enabled
         )
     }
     private let circularDetector = CircularScrollDetector(config: .default)
     private var circularActive = false
-    /// Whether THIS contact is allowed to become a circular scroll at all, decided once when the
-    /// finger lands and never revisited.
-    ///
-    /// The ring test used to be per-frame, so a single stroke that began in the middle and ran out
-    /// to the edge would start scrolling partway through: once past `minRadius`, continuing along
-    /// the edge sweeps the angle, which is indistinguishable from deliberate circling. Deciding at
-    /// touchdown makes one contact mean one thing. A stroke that starts in the middle moves the
-    /// cursor for its whole life, however far out it wanders; a stroke that starts on the ring may
-    /// still become a scroll once it has turned enough.
-    ///
-    /// The opposite direction was already safe: `circularActive` latches, and the scroll branch
-    /// returns before the cursor is touched.
+    // Only contacts that begin on the ring may transition to scrolling.
     private var circularEligible = false
-    /// Set once this touch scrolls (circular or two-finger). A scrolling touch can NEVER also
-    /// fire a swipe or tap — scroll and swipe are mutually exclusive within one touch.
+    // Neither a ring scroll nor a two-finger scroll may end as a click.
     private var didScroll = false
     /// Sub-pixel accumulator so smooth continuous rotation emits whole scroll pixels as they add up.
     private var scrollRemainder: Double = 0
-    /// Press-to-click freeze: pressing to click makes contact (zTotal) spike upward. A per-frame
-    /// rise above this threshold = a press starting → freeze the cursor for a short window so the
-    /// press/release doesn't drift the pointer.
-    var clickRiseThreshold: Double = 0.1
-    /// A press is a contact spike WITH the finger nearly still. If it's moving more than this
-    /// (normalized), it's a real cursor move — so a stray freeze is cancelled and the cursor never
-    /// feels stuck ("断触").
-    var pressMoveMax: Double = 0.025
-    private var pressFreezeWindow = 15
+    private let pressFreezeWindow = 15
     private var pressFreezeFrames = 0
 
     private var lastContact: Float = 0
@@ -188,42 +154,8 @@ class TouchHandler {
     private var scrollEmitted: Double = 0
     private let tapMaxDuration: Double = 0.22
     private let tapMaxDistance: CGFloat = 0.07
-    // Swipe detection: velocity-gated single-finger flick. Distance > 35% of trackpad in < 350ms,
-    // with the dominant axis at least 2× the orthogonal axis (rejects diagonal wobble).
-    private let swipeMinDistance: CGFloat = 0.35
-    private let swipeMaxDuration: Double = 0.35
-    private let swipeAxisRatio: CGFloat = 2.0
-    private var hadMultipleFingersInSession = false
-
-    /// Fired on touch-up when a single-finger flick is detected. Dispatched on main.
-    var onSwipe: ((SwipeDirection) -> Void)?
-    /// Fired on touch-up for a still two-finger tap (a two-finger drag scrolls instead).
-    var onTwoFingerTap: (() -> Void)?
-    /// Fired when the cursor is "shaken" (rapid horizontal back-and-forth) — used to trigger the
-    /// find-my-cursor highlight. Dispatched on main. Wiring gates it on the enabled setting.
-    var onShake: (() -> Void)?
-
-    // MARK: - Shake-to-locate detection
-    // Feeds the per-frame horizontal movement (post-deadzone, PRE-accel) into a sign-reversal
-    // counter: each time dx flips sign while |dx| is above `shakeSpeedThreshold`, a reversal is
-    // recorded; `shakeReversals` reversals within `shakeWindow` seconds fire `onShake`. Debounced
-    // so it can't re-fire faster than `shakeDebounce`.
-    /// Reversals required within the window to count as a shake.
-    var shakeReversals: Int = 3
-    /// Sliding window (seconds) the reversals must fall within.
-    var shakeWindow: TimeInterval = 0.45
-    /// Minimum per-frame |dx| (normalized units, same as the deadzone) for a frame to count —
-    /// gates out slow drift so only a brisk shake triggers.
-    var shakeSpeedThreshold: CGFloat = 0.02
-    /// Minimum seconds between two shake fires.
-    private let shakeDebounce: TimeInterval = 0.4
-    private var shakeLastSign = 0
-    private var shakeReversalTimes: [Double] = []
-    private var shakeLastFireTime: Double = 0
-    /// Highest finger count seen this touch session (to classify two-finger gestures on lift).
     private var sessionMaxFingers = 0
     private let reconnectInterval: TimeInterval = 2.0
-    private let idleTimeout: TimeInterval = 90.0
     private let touchStarvationThreshold: TimeInterval = 15.0
 
     init(cursorController: CursorController) {
@@ -234,87 +166,42 @@ class TouchHandler {
         stop()
     }
     
-    func start() {
-        touchStateLock.lock()
-        guard !running else {
-            touchStateLock.unlock()
-            return
+    @MainActor
+    func start(for physicalID: String) {
+        guard selectedRemote != physicalID else { return }
+        stop()
+        selectedRemote = physicalID
+        reconcile()
+        let rescan: @MainActor @Sendable () -> Void = { [weak self] in
+            self?.reconcile(recoverSilent: true)
         }
-        running = true
-        touchStateLock.unlock()
-        findAndReconcileDevices(logInventory: true)
-        startReconnectTimer()
-        // Restart MT device after sleep (trackpad stops delivering until restarted).
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.restartTrackpadAfterWake()
+        let timer = Timer(timeInterval: reconnectInterval, repeats: true) { _ in
+            MainActor.assumeIsolated { rescan() }
         }
+        reconnectTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
-    
+
     func stop() {
-        touchStateLock.lock()
-        running = false
-        touchStateLock.unlock()
-        if let obs = wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-            wakeObserver = nil
-        }
+        selectedRemote = nil
         reconnectTimer?.invalidate()
         reconnectTimer = nil
-        fastReconnectTimer?.invalidate()
-        fastReconnectTimer = nil
-        stopAllDevices()
-        touchStateLock.lock()
-        resetTouchSessionWithoutAction()
-        activeTouchDevice.reset()
-        touchStateLock.unlock()
-        if cursorController.cancelSyntheticInput() {
-            rmDebug("🛟 released SiriRemote synthetic mouse button during touch teardown")
-        }
+        retry?.cancel()
+        retry = nil
+        detach()
+        resetPhysicalButtons()
     }
-    
-    /// Call when HID button activity is detected (e.g. after remote wake). Re-scans MT devices
-    /// after HID activity. A newly connected second remote must be discovered even while the first
-    /// touch surface is healthy, so this reconciles the complete set rather than returning early.
+
+    /// A wake press can precede the new MT service. Coalesce the delayed rescan.
     func tryReconnectTrackpad() {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.tryReconnectTrackpad() }
-            return
+        guard selectedRemote != nil, retry == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.retry = nil
+            self?.reconcile()
         }
-        guard isRunning else { return }
-        let doScan = { [weak self] in
-            self?.findAndReconcileDevices(logInventory: false)
-        }
-        doScan()
-        // Device may re-enumerate shortly after HID activity; retry once after a short delay.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { doScan() }
-        // A connected surface already has the normal two-second reconciliation timer. Only use the
-        // aggressive recovery loop when every touch surface is missing; otherwise every ordinary
-        // button press would keep a needless 500 ms scan running for twenty seconds.
-        guard devices.isEmpty else { return }
-        fastReconnectTimer?.invalidate()
-        let startDate = Date()
-        fastReconnectTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
-            guard let self = self else { timer.invalidate(); return }
-            if Date().timeIntervalSince(startDate) > 20 {
-                timer.invalidate()
-                self.fastReconnectTimer = nil
-                return
-            }
-            self.findAndReconcileDevices(logInventory: false)
-        }
-        if let timer = fastReconnectTimer {
-            RunLoop.main.add(timer, forMode: .common)
-        }
-    }
-    
-    private func restartTrackpadAfterWake() {
-        guard isRunning else { return }
-        stopAllDevices()
-        findAndReconcileDevices(logInventory: true)
+        retry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        reconcile()
     }
 
     private func deviceID(_ dev: MTDevice) -> UInt64 {
@@ -322,228 +209,146 @@ class TouchHandler {
         MTDeviceGetDeviceID(dev, &value)
         return value
     }
-    
-    private func describe(_ dev: MTDevice) -> String {
-        let builtIn = MTDeviceIsBuiltIn(dev)
-        var devID: UInt64 = 0; MTDeviceGetDeviceID(dev, &devID)
-        var fam: Int32 = 0; MTDeviceGetFamilyID(dev, &fam)
-        var w: Int32 = 0, h: Int32 = 0; MTDeviceGetSensorSurfaceDimensions(dev, &w, &h)
-        return "builtIn=\(builtIn) id=\(devID) family=\(fam) surface=\(w)x\(h)"
-    }
 
-    /// The Siri Remote clickpad is a small square (~2775×2775 in 0.01 mm units); trackpads are
-    /// far larger (>12000 on the long axis). Match the remote by its small surface so we never
-    /// accidentally attach to a Magic Trackpad or the built-in trackpad.
-    private func isRemoteSurface(_ dev: MTDevice) -> Bool {
-        var w: Int32 = 0, h: Int32 = 0
-        MTDeviceGetSensorSurfaceDimensions(dev, &w, &h)
-        let maxDim = max(w, h)
-        return maxDim > 0 && maxDim < 6000
-    }
-
-    private func findAndReconcileDevices(logInventory: Bool) {
-        guard isRunning else { return }
-        guard let cfArray = MTDeviceCreateList()?.takeRetainedValue() else { return }
-        let deviceList = cfArray as [MTDevice]
-        if logInventory {
-            rmDebug("📱 MTDeviceCreateList: \(deviceList.count) device(s)")
-            for (i, dev) in deviceList.enumerated() {
-                rmDebug("📱   [\(i)] \(describe(dev))")
+    /// Match the MT service to the selected HID remote. On older frameworks
+    /// without identity metadata only accept one unambiguous remote-sized surface.
+    private func surface(for physicalID: String, in list: [MTDevice]) -> MTDevice? {
+        let candidates = list.filter { dev in
+            var w: Int32 = 0, h: Int32 = 0
+            return !MTDeviceIsBuiltIn(dev)
+                && MTDeviceGetSensorSurfaceDimensions(dev, &w, &h) == 0
+                && min(w, h) > 0 && max(w, h) < 6000
+        }
+        for candidate in candidates {
+            let service = SRMTouchService(candidate)
+            if service != 0 {
+                func property(_ key: CFString) -> Any? {
+                    IORegistryEntrySearchCFProperty(service, kIOServicePlane, key, nil,
+                        IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
+                }
+                let vendor = property(kIOHIDVendorIDKey as CFString) as? Int
+                let product = property(kIOHIDProductIDKey as CFString) as? Int
+                if let vendor, vendor != 0x004C { continue }
+                if let product, product != 0x0315 { continue }
+                if let identity = remoteIdentity(property: property),
+                   identity.prefix(while: { $0 != ":" }) == physicalID.prefix(while: { $0 != ":" }) {
+                    if identity == physicalID { return candidate }
+                    continue
+                }
+                guard vendor == 0x004C, product == 0x0315 else { continue }
             }
+            if candidates.count == 1 { return candidate }
         }
-        let remotes = deviceList.filter { !MTDeviceIsBuiltIn($0) && isRemoteSurface($0) }
-        var liveByID: [UInt64: MTDevice] = [:]
-        for remote in remotes {
-            liveByID[deviceID(remote)] = remote
-        }
+        return nil
+    }
 
-        for id in Set(devices.keys).subtracting(liveByID.keys) {
-            stopDevice(id: id)
+    private func reconcile(recoverSilent: Bool = false) {
+        guard let selectedRemote, let array = MTDeviceCreateList()?.takeRetainedValue() else { return }
+        guard let next = surface(for: selectedRemote, in: array as [MTDevice]) else {
+            detach()
+            return
         }
-        for (id, remote) in liveByID {
-            if let current = devices[id], MTDeviceIsRunning(current) { continue }
-            if devices[id] != nil { stopDevice(id: id) }
-            startDevice(remote, id: id)
+        if let current = device {
+            // Wrappers may change on each scan. Services change on reconnect even
+            // when the system reuses the numerical device ID.
+            let old = SRMTouchService(current), new = SRMTouchService(next)
+            let same = old != 0 && new != 0 ? IOObjectIsEqualTo(old, new) != 0
+                : deviceID(current) == deviceID(next)
+            touchStateLock.lock()
+            let silent = recoverSilent && Self.machDeltaToSeconds(from: lastTouchTime) > touchStarvationThreshold
+            touchStateLock.unlock()
+            if same && MTDeviceIsRunning(current) && !silent { return }
+            detach()
         }
-        if remotes.isEmpty {
-            rmDebug("📱 no remote-sized multitouch device found; not attaching")
-        }
-    }
-    
-    private func startDevice(_ dev: MTDevice, id: UInt64) {
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        MTRegisterContactFrameCallbackWithRefcon(dev, touchCallback, refcon)
-        MTDeviceStart(dev, 0)
-        devices[id] = dev
-        // Reset so we don't immediately re-enter starvation and restart every 2s when no touches yet.
-        lastTouchTime = mach_absolute_time()
-        rmDebug("📱 remote touch surface started id=\(id) activeSurfaces=\(devices.count)")
-    }
-    
-    private func stopDevice(id: UInt64) {
-        guard let dev = devices.removeValue(forKey: id) else { return }
-        MTUnregisterContactFrameCallback(dev, touchCallback)
-        MTDeviceStop(dev)
+        device = next
         touchStateLock.lock()
-        if activeTouchDevice.endIfActive(id) { resetTouchSessionWithoutAction() }
+        registration = TouchCallbackRoute.shared.register(self)
+        activeHandle = ObjectIdentifier(next)
+        lastTouchTime = mach_absolute_time()
         touchStateLock.unlock()
-        rmDebug("📱 remote touch surface stopped id=\(id) activeSurfaces=\(devices.count)")
-    }
-
-    private func stopAllDevices() {
-        for id in Array(devices.keys) { stopDevice(id: id) }
-    }
-    
-    private func startReconnectTimer() {
-        reconnectTimer = Timer.scheduledTimer(withTimeInterval: reconnectInterval, repeats: true) { [weak self] _ in
-            self?.checkAndReconnect()
-        }
-        // Fire when app is in background (menu bar only); otherwise timer may not run.
-        if let timer = reconnectTimer {
-            RunLoop.main.add(timer, forMode: .common)
+        MTRegisterContactFrameCallbackWithRefcon(
+            next, touchCallback, UnsafeMutableRawPointer(bitPattern: registration)
+        )
+        let result = MTDeviceStart(next, 0)
+        if result != 0 {
+            rmDebug("A2854 touch start failed: \(result)")
+            detach()
         }
     }
-    
-    private func checkAndReconnect() {
-        let timeSinceLastTouch = lastTouchTime == 0 ? 0 : Self.machDeltaToSeconds(from: lastTouchTime)
 
-        guard let cfArray = MTDeviceCreateList()?.takeRetainedValue() else { return }
-        let listed = cfArray as [MTDevice]
-        let liveRemoteIDs = Set(listed.filter {
-            !MTDeviceIsBuiltIn($0) && isRemoteSurface($0)
-        }.map(deviceID))
-        let knownIDs = Set(devices.keys)
-        let hasStoppedDevice = devices.values.contains { !MTDeviceIsRunning($0) }
-
-        // Reconcile immediately when a second surface appears or one disappears. If all known
-        // surfaces have been silent long enough, restart the set to recover from remote sleep.
-        if liveRemoteIDs != knownIDs || hasStoppedDevice || devices.isEmpty {
-            findAndReconcileDevices(logInventory: true)
-        } else if timeSinceLastTouch > touchStarvationThreshold
-                    || (timeSinceLastTouch > idleTimeout && listed.count > 1) {
-            stopAllDevices()
-            findAndReconcileDevices(logInventory: true)
-        }
+    private func detach() {
+        guard let current = device else { return }
+        device = nil
+        touchStateLock.lock()
+        TouchCallbackRoute.shared.unregister(registration)
+        registration = 0
+        activeHandle = nil
+        invalidateContact()
+        touchStateLock.unlock()
+        // Never wait for a callback while holding its lock.
+        MTUnregisterContactFrameCallback(current, touchCallback)
+        MTDeviceStop(current)
+        _ = cursorController.cancelSyntheticInput()
     }
-    
-    private let dumpTouches = CommandLine.arguments.contains("--dump-touches")
-    private static var dumpCount = 0
 
-    /// `--dump-z`: log only the contact-strength signals, for much longer, to find out how much
-    /// dynamic range there is between a light touch and a firm press. The pad is capacitive, not
-    /// force-sensing, so these measure coupling area rather than force — the question is whether
-    /// that proxy separates cleanly enough to act on.
-    private let dumpZ = CommandLine.arguments.contains("--dump-z")
-    private static var zCount = 0
-
-    /// `--dump-press`: every frame on a monotonic clock shared with the Select button events, so a
-    /// press can be aligned against the touch signal and the lead time measured rather than guessed.
-    private let dumpPress = CommandLine.arguments.contains("--dump-press")
-
-    func handleTouches(device: MTDevice?, touches: UnsafeMutablePointer<MTTouch>?,
-                       count: Int, timestamp: Double) {
+    fileprivate func handleTouches(device: MTDevice?, registration: UInt,
+                                   touches: UnsafeMutablePointer<MTTouch>?, count: Int) {
         guard let device else { return }
-        let sourceID = deviceID(device)
         touchStateLock.lock()
         defer { touchStateLock.unlock() }
-        guard running else { return }
-
-        if count > 0 {
-            if activeTouchDevice.beginOrContinue(sourceID) {
-                // Switching surfaces is ownership transfer, not a lift from the prior surface.
-                // Cancel its partial tap/swipe/scroll without firing an action, then let this frame
-                // establish the new remote's clean anchor immediately.
-                resetTouchSessionWithoutAction()
-                rmDebug("📱 active touch surface switched to id=\(sourceID)")
-            }
-        } else if !activeTouchDevice.endIfActive(sourceID) {
-            return
-        }
-
-        if dumpPress, let touches = touches {
-            if count == 0 {
-                rmDebug(String(format: "PRESSLOG t=%.4f n=0", CACurrentMediaTime()))
-            } else {
-                let t = touches[0]
-                rmDebug(String(format:
-                    "PRESSLOG t=%.4f n=%d z=%.4f d=%.4f maj=%.3f min=%.3f st=%d x=%.4f y=%.4f",
-                    CACurrentMediaTime(), count, t.zTotal, t.zDensity,
-                    t.majorAxis, t.minorAxis, t.state.rawValue,
-                    t.normalizedVector.position.x, t.normalizedVector.position.y))
-            }
-        }
-
-        if dumpZ, let touches = touches, count > 0, TouchHandler.zCount < 900 {
-            let t = touches[0]
-            TouchHandler.zCount += 1
-            rmDebug(String(format: "📊 zTotal=%.4f zDensity=%.4f major=%.2f minor=%.2f state=%d n=(%.3f,%.3f)",
-                           t.zTotal, t.zDensity, t.majorAxis, t.minorAxis,
-                           t.state.rawValue, t.normalizedVector.position.x, t.normalizedVector.position.y))
-        }
-        if dumpTouches, let touches = touches, count > 0, TouchHandler.dumpCount < 40 {
-            for i in 0..<count {
-                let t = touches[i]
-                TouchHandler.dumpCount += 1
-                rmDebug(String(format:
-                    "👆 n=(%.4f,%.4f) v=(%.3f,%.3f) | abs=(%.4f,%.4f) absV=(%.3f,%.3f) | "
-                  + "zTotal=%.4f zDensity=%.4f | major=%.3f minor=%.3f angle=%.3f | "
-                  + "state=%d finger=%d hand=%d path=%d f9=%d f14=%d f15=%d",
-                    t.normalizedVector.position.x, t.normalizedVector.position.y,
-                    t.normalizedVector.velocity.x, t.normalizedVector.velocity.y,
-                    t.absoluteVector.position.x, t.absoluteVector.position.y,
-                    t.absoluteVector.velocity.x, t.absoluteVector.velocity.y,
-                    t.zTotal, t.zDensity,
-                    t.majorAxis, t.minorAxis, t.angle,
-                    t.state.rawValue, t.fingerID, t.handID, t.pathIndex,
-                    t.field9, t.field14, t.field15))
-            }
-        }
+        guard registration == self.registration, activeHandle == ObjectIdentifier(device),
+              count >= 0 else { return }
         lastTouchTime = mach_absolute_time()
-        countFrame(timestamp: timestamp)
-
-        // Click-ring/centre buttons are pressed through the glass. Suppress the matching contact so
-        // one physical press cannot also move the pointer or become a swipe/tap gesture.
-        if RemoteInputHandler.isTouchGuarded {
-            lastTouchPosition = nil
-            lastTouchCount = 0
-            return
-        }
+        guard glassButtons.isEmpty, CACurrentMediaTime() >= guardUntil else { return }
 
         guard count > 0, let touchPtr = touches else {
-            // Touch ended
-            handleTouchEnd()
-            lastTouchPosition = nil
-            lastTouchCount = 0
+            endContact()
             return
         }
-        
+
         // Calculate average position of all active touches
         var avgX: Float = 0
         var avgY: Float = 0
         var activeTouchCount = 0
-        var contactSize: Float = 0   // total contact "quality"/pressure — grows when you press to click
+        var contactSize: Float = 0
+        var singleTouch: MTTouch?
 
         for i in 0..<count {
             let touch = touchPtr[i]
 
             // Only process active touches
             if touch.state == MTTouchStateTouching || touch.state == MTTouchStateMakeTouch {
-                avgX += touch.normalizedVector.position.x
-                avgY += touch.normalizedVector.position.y
+                let position = touch.normalizedVector.position
+                // A malformed private-framework frame must not reach integer scroll
+                // conversion, or turn a partial gesture into a tap.
+                guard (-1...2).contains(position.x), (-1...2).contains(position.y),
+                      touch.zTotal.isFinite else {
+                    resetTouchSessionWithoutAction()
+                    return
+                }
+                avgX += position.x
+                avgY += position.y
                 contactSize += touch.zTotal
                 activeTouchCount += 1
+                singleTouch = touch
             }
         }
         
         guard activeTouchCount > 0 else {
-            handleTouchEnd()
-            lastTouchPosition = nil
-            lastTouchCount = 0
+            endContact()
             return
         }
-        
-        if activeTouchCount >= 2 {
-            hadMultipleFingersInSession = true
+        // Missing lifts must not carry over the initial contact radius. A second
+        // finger lifting is still part of the original two-finger gesture.
+        if activeTouchCount == 1, let touch = singleTouch {
+            let make = touch.state == MTTouchStateMakeTouch
+            if let prior = lastSingleTouch,
+               prior.finger != touch.fingerID || prior.path != touch.pathIndex || (make && !prior.wasMake) {
+                resetTouchSessionWithoutAction()
+            }
+            lastSingleTouch = (touch.fingerID, touch.pathIndex, make)
+        } else {
+            lastSingleTouch = nil
         }
         sessionMaxFingers = max(sessionMaxFingers, activeTouchCount)
 
@@ -554,7 +359,6 @@ class TouchHandler {
         
         // Handle touch start
         if lastTouchPosition == nil {
-            hadMultipleFingersInSession = false
             circularActive = false
             didScroll = false
             scrollRemainder = 0
@@ -567,7 +371,6 @@ class TouchHandler {
             let landing = hypot(Double(currentPos.x) - 0.5, Double(currentPos.y) - 0.5)
             circularEligible = featurePolicy.permits(.circularScroll)
                 && landing >= circularConfig.minRadius
-            shakeLastSign = 0
             circularDetector.reset()
             cursorController.resetMoveAccumulator()
             sessionMaxFingers = activeTouchCount
@@ -578,6 +381,11 @@ class TouchHandler {
             return
         }
         
+        // A fast circle can finish close to the initial point. The entire path
+        // must stay inside the tap tolerance, even when ring scrolling is off.
+        maxTapTravel = max(maxTapTravel, hypot(currentPos.x - touchStartPosition.x,
+                                               currentPos.y - touchStartPosition.y))
+
         // Calculate delta
         let deltaX = currentPos.x - (lastTouchPosition?.x ?? currentPos.x)
         let deltaY = currentPos.y - (lastTouchPosition?.y ?? currentPos.y)
@@ -589,26 +397,13 @@ class TouchHandler {
                 let radians = circularDetector.feed(x: Double(currentPos.x), y: Double(currentPos.y))
                 if radians != 0 { circularActive = true; didScroll = true }
                 if circularActive {
-                    // Velocity-based gain, the same idea as the cursor's pointer acceleration:
-                    // circle slowly and the wheel stays slow and precise, circle fast and it covers
-                    // ground. Without this the wheel was strictly 1:1 with rotation, so reaching the
-                    // bottom of a long page meant many full turns.
-                    //
-                    // `radians` is per-frame rotation, so |radians| IS the angular speed in the
-                    // units this curve is expressed in. The gain scales the increment before it is
-                    // accumulated, which keeps the easing below unchanged — the wheel still follows
-                    // a position target, it is just a gained one.
-                    let omega = abs(CGFloat(radians))
-                    var t = smoothstep(omega,
-                                       CGFloat(circularConfig.accelLowSpeed),
-                                       CGFloat(circularConfig.accelHighSpeed))
-                    // Bend the ramp. smoothstep alone is symmetric; a wheel wants a long flat
-                    // precise stretch before it climbs, which is what an exponent > 1 gives.
-                    let curve = CGFloat(circularConfig.accelCurve)
-                    if curve != 1, t > 0 { t = pow(t, curve) }
-                    let gain = CGFloat(circularConfig.accelMin)
-                        + (CGFloat(circularConfig.accelMax) - CGFloat(circularConfig.accelMin)) * t
-                    rotationTotal += Double(radians) * Double(gain)
+                    // Apply acceleration to the increment before easing toward the target.
+                    let gain = acceleration(abs(radians), low: circularConfig.accelLowSpeed,
+                                            high: circularConfig.accelHighSpeed,
+                                            curve: circularConfig.accelCurve,
+                                            minimum: circularConfig.accelMin,
+                                            maximum: circularConfig.accelMax)
+                    rotationTotal += radians * gain
                     let target = rotationTotal * circularConfig.pixelsPerRadian
                     let step = (target - scrollEmitted) * circularConfig.scrollEase
                     scrollEmitted += step
@@ -631,30 +426,16 @@ class TouchHandler {
             // it resumes cleanly.
             let rise = contactSize - lastContact
             lastContact = contactSize
-            let fingerStill = Double(hypot(deltaX, deltaY)) < pressMoveMax
-            // Press onset = contact spikes up WHILE the finger is nearly still.
-            //
-            // Deliberately a SINGLE-frame rise, not a cumulative one over a window. The window
-            // version was tried and reverted: measurement said it should fire earlier, and it did —
-            // but it also fired whenever the contact patch simply grew mid-slide, which stopped the
-            // cursor dead in the middle of a stroke. Firing late and briefly is less intrusive than
-            // firing early and wrongly.
-            if Double(rise) > clickRiseThreshold && fingerStill {
+            let speed = Double(hypot(deltaX, deltaY))
+            let fingerStill = speed < settings.pressMoveMax
+            // A single-frame spike with a still finger distinguishes a press from a slide.
+            if Double(rise) > settings.clickRiseThreshold && fingerStill {
                 pressFreezeFrames = pressFreezeWindow
             }
             // Freeze during the physical click, or during a press-onset window — but only while the
             // finger stays still. Clear finger movement cancels a stray freeze immediately, so the
             // cursor never feels stuck.
-            //
-            // An active DRAG is exempt: holding select past stickyDragThreshold starts a drag
-            // (RemoteInputHandler.handleSelectButton) whose whole purpose is to move the pointer
-            // with the button down. `isClickActive` stays true for the entire hold, so without this
-            // exemption the freeze swallowed every drag frame and press-and-drag did nothing at all
-            // — the drag was started, mouseDown/mouseUp were posted, but the pointer never moved.
-            // The freeze still applies for the first stickyDragThreshold of the hold, which is the part
-            // that actually needs to be steady.
-            let frozenByClick = cursorController.isClickActive && !cursorController.isDragging
-            if frozenByClick || (pressFreezeFrames > 0 && fingerStill) {
+            if cursorController.isClickActive || (pressFreezeFrames > 0 && fingerStill) {
                 if pressFreezeFrames > 0 { pressFreezeFrames -= 1 }
                 lastTouchPosition = currentPos
                 lastTouchCount = activeTouchCount
@@ -664,13 +445,11 @@ class TouchHandler {
 
             // Jitter deadzone: ignore sub-threshold frames and keep the anchor so slow
             // deliberate motion still accumulates across frames, but tremor nets ~zero.
-            if hypot(deltaX, deltaY) < cursorDeadzone {
+            if speed < settings.cursorDeadzone {
                 lastTouchCount = activeTouchCount
                 return
             }
-            // Shake-to-locate: fed the post-deadzone, pre-accel horizontal delta of a real move.
-            detectShake(dx: deltaX, timestamp: timestamp)
-            moveCursor(deltaX: deltaX, deltaY: deltaY)
+            moveCursor(deltaX: deltaX, deltaY: deltaY, speed: speed)
             lastTouchPosition = currentPos
         } else if activeTouchCount == 2 && lastTouchCount == 2 {
             if featurePolicy.permits(.pointerOrGesture) {
@@ -685,21 +464,35 @@ class TouchHandler {
         lastTouchCount = activeTouchCount
     }
 
-    private var isRunning: Bool {
-        touchStateLock.lock()
-        defer { touchStateLock.unlock() }
-        return running
+    private func endContact() {
+        guard let last = lastTouchPosition else { return }
+        defer { resetTouchSessionWithoutAction() }
+        guard !didScroll, featurePolicy.permits(.pointerOrGesture),
+              !cursorController.isClickActive,
+              Self.machDeltaToSeconds(from: touchStartTime) < tapMaxDuration else { return }
+        if sessionMaxFingers >= 2 {
+            let distance = hypot(last.x - touchStartPosition.x, last.y - touchStartPosition.y)
+            if distance < tapMaxDistance { enqueue { $0.cursorController.performRightClick() } }
+        } else if maxTapTravel < tapMaxDistance {
+            enqueue { $0.cursorController.performClick() }
+        }
     }
 
-    /// Drop an interrupted device's partial gesture without manufacturing a tap, swipe or click.
+    private func invalidateContact() {
+        outputGeneration &+= 1
+        resetTouchSessionWithoutAction()
+    }
+
+    /// Drop an interrupted device's partial gesture without manufacturing a click.
     /// Caller owns `touchStateLock`.
     private func resetTouchSessionWithoutAction() {
+        lastSingleTouch = nil
         lastTouchPosition = nil
         lastTouchCount = 0
         lastContact = 0
         touchStartTime = 0
         touchStartPosition = .zero
-        hadMultipleFingersInSession = false
+        maxTapTravel = 0
         sessionMaxFingers = 0
         circularActive = false
         circularEligible = false
@@ -708,149 +501,40 @@ class TouchHandler {
         rotationTotal = 0
         scrollEmitted = 0
         pressFreezeFrames = 0
-        shakeLastSign = 0
-        shakeReversalTimes.removeAll()
         circularDetector.reset()
         cursorController.resetMoveAccumulator()
     }
     
-    /// Classify a flick delta into a swipe direction (nil if too diagonal).
-    /// y increases toward the top of the trackpad in MultitouchSupport coordinates.
-    private func swipeDirection(dx: CGFloat, dy: CGFloat) -> SwipeDirection? {
-        let absDx = abs(dx), absDy = abs(dy)
-        if absDx > absDy * swipeAxisRatio { return dx > 0 ? .right : .left }
-        if absDy > absDx * swipeAxisRatio { return dy > 0 ? .up : .down }
-        return nil
-    }
-
-    private func handleTouchEnd() {
-        guard lastTouchPosition != nil else { return }
-
-        // Hard rule: if this touch scrolled (circular ring or two-finger), it is ONLY a scroll —
-        // never also a swipe or tap. Scroll and swipe are mutually exclusive within one touch.
-        if didScroll {
-            didScroll = false
-            circularActive = false
-            return
-        }
-
-        guard featurePolicy.permits(.pointerOrGesture) else { return }
-
-        // Don't trigger tap if physical click button is active
-        if cursorController.isClickActive {
-            return
-        }
-        let duration = Self.machDeltaToSeconds(from: touchStartTime)
-        let dx = (lastTouchPosition?.x ?? 0) - touchStartPosition.x
-        let dy = (lastTouchPosition?.y ?? 0) - touchStartPosition.y
-        let movement = hypot(dx, dy)
-
-        // Two fingers that did NOT scroll → a quick still two-finger tap (right-click by default).
-        // A two-finger drag scrolled and was already handled by the didScroll lock above.
-        if sessionMaxFingers >= 2 {
-            if duration < tapMaxDuration, movement < tapMaxDistance {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.canDispatchPointerAction else { return }
-                    self.onTwoFingerTap?()
-                }
-            }
-            return
-        }
-
-        // One-finger swipe (flick). Distance threshold is well above tapMaxDistance, so a swipe
-        // can never also register as a tap.
-        if duration < swipeMaxDuration, movement > swipeMinDistance,
-           let direction = swipeDirection(dx: dx, dy: dy) {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.canDispatchPointerAction else { return }
-                self.onSwipe?(direction)
-            }
-            return
-        }
-
-        if duration < tapMaxDuration && movement < tapMaxDistance {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.canDispatchPointerAction else { return }
-                self.cursorController.performClick()
-            }
+    /// Caller holds the frame lock. Discard queued output from a retired surface,
+    /// including rapid stop/restart, physical click or feature switch changes.
+    private func enqueue(_ send: @escaping @Sendable (TouchHandler) -> Void) {
+        let token = registration
+        let generation = outputGeneration
+        DispatchQueue.main.async {
+            guard let handler = TouchCallbackRoute.shared.resolve(token) else { return }
+            let valid = handler.touchStateLock.withLock { handler.outputGeneration == generation }
+            if valid { send(handler) }
         }
     }
 
-    /// Revalidate deferred touch actions on the queue where they execute. `stop()` flips `running`
-    /// before waiting for the callback lock, so work enqueued by an older frame becomes inert.
-    private var canDispatchPointerAction: Bool {
-        touchStateLock.lock()
-        defer { touchStateLock.unlock() }
-        return running && touchInputEnabled
-    }
-    
-    /// smoothstep(v, lo, hi): 0 below lo, 1 above hi, smooth (ease-in/out) in between.
-    private func smoothstep(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
-        guard hi > lo else { return v < lo ? 0 : 1 }
-        let t = min(max((v - lo) / (hi - lo), 0), 1)
-        return t * t * (3 - 2 * t)
+    // Pointer motion and the ring use the same smoothstep curve with different units.
+    private func acceleration(_ speed: Double, low: Double, high: Double, curve: Double,
+                              minimum: Double, maximum: Double) -> Double {
+        guard high > low else { return speed < low ? minimum : maximum }
+        let t = min(max((speed - low) / (high - low), 0), 1)
+        let smooth = t * t * (3 - 2 * t)
+        let gain = curve == 1 || smooth == 0 ? smooth : pow(smooth, curve)
+        return minimum + (maximum - minimum) * gain
     }
 
-    private func moveCursor(deltaX: CGFloat, deltaY: CGFloat) {
-        // Velocity-based acceleration: slow finger motion → precise (accelMin), fast → reach
-        // (accelMax), smooth between. v is the per-frame delta magnitude (same normalized units
-        // as the deadzone). This is the ONLY place the delta is scaled (CursorController no longer
-        // double-scales), so the accel curve fully controls the feel.
-        let v = hypot(deltaX, deltaY)
-        var t = smoothstep(v, accelLowSpeed, accelHighSpeed)
-        if accelCurve != 1, t > 0 { t = pow(t, accelCurve) }
-        let accelMul = accelMin + (accelMax - accelMin) * t
-        let effectiveSpeed = cursorSpeed * accelMul
-        let scaledX = deltaX * cursorScale * effectiveSpeed
-        let scaledY = -deltaY * cursorScale * effectiveSpeed
-
-        // Post directly on the multitouch callback thread — CursorController.moveCursor is
-        // CoreGraphics-only and thread-safe, so there is NO main-thread hop (that per-frame
-        // `DispatchQueue.main.sync` was the main source of cursor stutter).
-        cursorController.moveCursor(deltaX: scaledX, deltaY: scaledY)
+    private func moveCursor(deltaX: CGFloat, deltaY: CGFloat, speed: Double) {
+        let gain = acceleration(speed, low: settings.accelLowSpeed, high: settings.accelHighSpeed,
+                                curve: settings.accelCurve, minimum: settings.accelMin,
+                                maximum: settings.accelMax)
+        let effectiveSpeed = CGFloat(settings.cursorSpeed * gain)
+        cursorController.moveCursor(deltaX: deltaX * cursorScale * effectiveSpeed,
+                                    deltaY: -deltaY * cursorScale * effectiveSpeed)
     }
-    
-    /// Shake detector: count horizontal sign reversals of brisk motion; fire `onShake` when
-    /// `shakeReversals` land within `shakeWindow`. `now` is the MT frame timestamp (seconds).
-    private func detectShake(dx: CGFloat, timestamp now: Double) {
-        guard onShake != nil else { return }
-        // Only frames with brisk horizontal motion participate; slow drift neither counts nor
-        // resets the tracked sign.
-        guard abs(dx) >= shakeSpeedThreshold else { return }
-        let sign = dx > 0 ? 1 : -1
-        if shakeLastSign != 0 && sign != shakeLastSign {
-            shakeReversalTimes.append(now)
-            shakeReversalTimes.removeAll { now - $0 > shakeWindow }
-            if shakeReversalTimes.count >= shakeReversals && now - shakeLastFireTime > shakeDebounce {
-                shakeLastFireTime = now
-                shakeReversalTimes.removeAll()
-                DispatchQueue.main.async { [weak self] in self?.onShake?() }
-            }
-        }
-        shakeLastSign = sign
-    }
-
-    // MARK: - Frame-rate measurement (diagnostic)
-    private var frameCount = 0
-    private var frameWindowStart: Double = 0
-    /// Log the touch report rate ~once/sec while a finger is down, to quantify the remote's BLE
-    /// sampling ceiling vs. our processing. `timestamp` is the MT frame time in seconds.
-    private func countFrame(timestamp: Double) {
-        if frameWindowStart == 0 { frameWindowStart = timestamp }
-        frameCount += 1
-        let elapsed = timestamp - frameWindowStart
-        if elapsed >= 1.0 {
-            rmDebug(String(
-                format: "⏱ touch rate: %.0f Hz (%d frames / %.2fs)",
-                Double(frameCount) / elapsed,
-                frameCount,
-                elapsed
-            ))
-            frameCount = 0
-            frameWindowStart = timestamp
-        }
-    }
-
     /// Emit smooth circular scroll: carry the sub-pixel remainder so a steady rotation scrolls
     /// evenly instead of stepping between whole pixels.
     private func emitCircularScroll(pixels: Double) {
@@ -859,17 +543,14 @@ class TouchHandler {
         guard whole != 0 else { return }
         scrollRemainder -= whole
         let delta = Int32(whole)
-        DispatchQueue.main.async { [weak self] in
-            self?.cursorController.scroll(deltaX: 0, deltaY: delta)
-        }
+        enqueue { $0.cursorController.scroll(deltaX: 0, deltaY: delta) }
     }
 
     private func performScroll(deltaX: CGFloat, deltaY: CGFloat) {
+        let scrollScale = CGFloat(max(80, min(700, circularConfig.pixelsPerRadian * 4)))
         let scrollX = Int32(-deltaX * scrollScale)
         let scrollY = Int32(deltaY * scrollScale)
         
-        DispatchQueue.main.async { [weak self] in
-            self?.cursorController.scroll(deltaX: scrollX, deltaY: scrollY)
-        }
+        enqueue { $0.cursorController.scroll(deltaX: scrollX, deltaY: scrollY) }
     }
 }
