@@ -69,7 +69,7 @@ final class AppSwitcherKeyLatch {
     private func postKey(_ keyCode: CGKeyCode,
                          isDown: Bool,
                          flags: CGEventFlags) -> Bool {
-        guard let source = CGEventSource(stateID: .hidSystemState),
+        guard let source = RemoteEventSource.make(.hidSystemState),
               let event = CGEvent(
                 keyboardEventSource: source,
                 virtualKey: keyCode,

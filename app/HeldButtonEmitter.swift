@@ -29,7 +29,8 @@ enum HeldButtonEmitter {
     private static func keyboard(
         _ keyCode: CGKeyCode, _ edge: HeldButtonEdge
     ) -> (CGEvent, CGEventTapLocation)? {
-        guard let event = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState),
+        guard let source = RemoteEventSource.make(.hidSystemState),
+              let event = CGEvent(keyboardEventSource: source,
                                   virtualKey: keyCode, keyDown: edge.isDown) else { return nil }
         event.flags = []
         event.setIntegerValueField(.keyboardEventAutorepeat, value: edge.isRepeat ? 1 : 0)
@@ -40,15 +41,8 @@ enum HeldButtonEmitter {
     private static func media(
         _ keyCode: Int32, _ edge: HeldButtonEdge
     ) -> (CGEvent, CGEventTapLocation)? {
-        // NX media repeat events use the low bit of data1, with no intervening key-up. Posting
-        // at the session tap bypasses our HID-level interception of the remote's native stream.
-        let keyFlags = ((edge.isDown ? 0xa : 0xb) << 8) | (edge.isRepeat ? 1 : 0)
-        guard let event = NSEvent.otherEvent(
-            with: .systemDefined, location: .zero,
-            modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(keyFlags)),
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
-            subtype: 8, data1: Int(keyCode << 16) | keyFlags, data2: -1
-        )?.cgEvent else { return nil }
+        // The session tap bypasses our HID-level interception of the native stream.
+        guard let event = RemoteEventSource.media(keyCode, edge: edge) else { return nil }
         event.setIntegerValueField(.eventSourceUserData, value: 0x53524D48) // SRMH
         return (event, .cgSessionEventTap)
     }

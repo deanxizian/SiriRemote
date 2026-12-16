@@ -3,6 +3,7 @@ import Carbon
 import Foundation
 
 /// Selects an already-enabled Doubao input source and leaves it selected after the voice session.
+@MainActor
 final class DoubaoInputSourceCoordinator {
     private static let targetID = "com.bytedance.inputmethod.doubaoime.pinyin"
     private static let bundleID = "com.bytedance.inputmethod.doubaoime"
@@ -25,7 +26,6 @@ final class DoubaoInputSourceCoordinator {
         Self.inputSource(withID: Self.targetID, includeAllInstalled: true) != nil
     }
     var isSelected: Bool { Self.currentInputSourceID() == Self.targetID }
-    var currentSourceID: String? { Self.currentInputSourceID() }
 
     @discardableResult
     func selectDoubao() -> Bool {

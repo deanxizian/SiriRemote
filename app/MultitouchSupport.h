@@ -69,6 +69,11 @@ void MTDeviceRelease(MTDeviceRef device);
 OSStatus MTDeviceStart(MTDeviceRef device, int mode);
 OSStatus MTDeviceStop(MTDeviceRef device);
 bool MTDeviceIsRunning(MTDeviceRef device);
+// Older private frameworks may not export the service lookup. The reference is borrowed.
+io_service_t MTDeviceGetService(MTDeviceRef device) __attribute__((weak_import));
+static inline io_service_t SRMTouchService(MTDeviceRef device) {
+    return MTDeviceGetService ? MTDeviceGetService(device) : IO_OBJECT_NULL;
+}
 
 // Device properties
 bool MTDeviceIsValid(MTDeviceRef device);

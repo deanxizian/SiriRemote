@@ -1,6 +1,5 @@
 import Foundation
 
-
 /// Deterministic arbitration for the physical Siri button.
 ///
 /// A single short press emits Return after the double-tap window. Two short presses switch the
@@ -44,17 +43,15 @@ public struct SiriButtonGestureMachine: Sendable {
         at time: TimeInterval,
         holdThreshold: TimeInterval
     ) -> [Command] {
-        guard let startedAt = pressedAt else { return [] }
+        guard isPhysicallyPressed else { return [] }
+        let shortTap = !usedVoiceChord && !canActivateVoice(at: time, holdThreshold: holdThreshold)
         pressedAt = nil
-        let duration = max(0, time - startedAt)
-        let shortTap = !usedVoiceChord && duration + 1e-9 < holdThreshold
         let shouldSwitch = shortTap && isSecondTap
         if shortTap && !isSecondTap {
             pendingTapDeadline = time + Self.doubleTapInterval
         }
         isSecondTap = false
         usedVoiceChord = false
-        // Use the same floating-point boundary tolerance as voice activation.
         return shouldSwitch ? [.endVoice, .switchVoiceTarget] : [.endVoice]
     }
 
@@ -78,7 +75,13 @@ public struct SiriButtonGestureMachine: Sendable {
     /// press reaches the hold threshold.
     public func canActivateVoice(at time: TimeInterval, holdThreshold: TimeInterval) -> Bool {
         guard let startedAt = pressedAt else { return false }
-        return time - startedAt + 1e-9 >= holdThreshold
+        return Self.reachedHold(from: startedAt, at: time, threshold: holdThreshold)
+    }
+
+    static func reachedHold(from start: TimeInterval, at time: TimeInterval,
+                            threshold: TimeInterval = holdThreshold) -> Bool {
+        // Gesture release and recording activation must agree at the 300 ms boundary.
+        max(0, time - start) + 1e-9 >= threshold
     }
 
     /// A failed pre-warm does not change gesture classification: a short physical press must still

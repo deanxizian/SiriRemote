@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import IOKit.hidsystem
 
 /// Tests the App's actual coordinator and poll path, not a second implementation of its wiring.
 /// All OS effects are replaced: no real keys, permissions, input sources, capture or audio access.
@@ -45,13 +46,13 @@ enum VoiceKeyEmitter {
 
 @MainActor
 enum FixedKeyEmitter {
-    enum Key { case enter }
-    static func tap(_ key: Key) { Effects.returnCount += 1 }
+    static func sendReturn() { Effects.returnCount += 1 }
 }
 
 @MainActor
 final class RemoteAudioDemand {
-    func begin(session: UInt64) -> Bool {
+    func begin(session: UInt64, serviceID: UInt64) -> Bool {
+        precondition(serviceID == 77)
         Effects.captures.insert(session)
         return true
     }
@@ -98,7 +99,7 @@ enum VoiceCoordinatorTests {
 
     private static func edge(_ coordinator: VoiceCoordinator, _ down: Bool, at time: TimeInterval) {
         Effects.now = time
-        coordinator.handleSiri(pressed: down)
+        coordinator.handleSiri(pressed: down, serviceID: down ? 77 : 0)
     }
 
     private static func poll(_ coordinator: VoiceCoordinator, at time: TimeInterval) {
@@ -237,12 +238,137 @@ enum VoiceCoordinatorTests {
         }
     }
 
+    private static func checkMediaFilter() {
+        @Sendable func make(_ code: Int32, _ flags: Int = 0xa00) -> CGEvent {
+            NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil, subtype: 8,
+                data1: Int(code) << 16 | flags, data2: -1)!.cgEvent!
+        }
+        let filter = MediaKeyFilter()
+        var state = FixedButtonHoldState()
+        let play = make(NX_KEYTYPE_PLAY)
+        let up = make(NX_KEYTYPE_SOUND_UP)
+        let release = make(NX_KEYTYPE_SOUND_UP, 0xb00)
+        let repeated = make(NX_KEYTYPE_SOUND_UP, 0xa01)
+        expect(!filter.shouldConsume(up), "idle passes system volume")
+        _ = state.press(.playPause, at: 1, timing: nil)
+        filter.update(state)
+        expect(filter.shouldConsume(play, at: 3), "long remote hold suppresses its own NX duplicate")
+        expect(!filter.shouldConsume(up, at: 3), "unrelated key is passed through")
+        expect(!filter.shouldConsume(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+            mouseCursorPosition: .zero, mouseButton: .left)!, at: 3), "mouse clicks pass through")
+        state.release(.playPause, at: 3)
+        filter.update(state)
+        expect(filter.shouldConsume(play, at: 3.1), "short duplicate tail")
+        expect(!filter.shouldConsume(play, at: 3.4), "local media recovers")
+        filter.reset()
+        for mode in [TypelessVoiceMode.translate, .askAnything] {
+            Effects.reset()
+            let voice = makeCoordinator(.typeless)
+            voice.mediaFilter = filter
+            edge(voice, true, at: 0)
+            let code = mode == .translate ? NX_KEYTYPE_SOUND_UP : NX_KEYTYPE_SOUND_DOWN
+            let received = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                if filter.shouldConsume(make(code)) { received.signal() }
+            }
+            expect(received.wait(timeout: .now() + 1) == .success, "NX chord never waits for main")
+            poll(voice, at: 0.30)
+            poll(voice, at: 0.32)
+            expect(Effects.keyEvents.map(\.key) == VoiceShortcut.typeless(mode).keys,
+                   "NX-only chord selects the correct Typeless mode")
+            voice.abort(reason: "test")
+            filter.reset()
+        }
+        Effects.reset()
+        let ordered = makeCoordinator(.typeless)
+        ordered.mediaFilter = filter
+        edge(ordered, true, at: 0)
+        expect(filter.shouldConsume(up), "first NX mode choice")
+        expect(ordered.handleVoiceVolumeButton(.down), "later HID mode choice")
+        poll(ordered, at: 0.30)
+        poll(ordered, at: 0.32)
+        expect(Effects.keyEvents.map(\.key) == VoiceShortcut.typeless(.askAnything).keys,
+               "an older queued NX choice cannot override a later HID choice")
+        ordered.shutdown()
+        filter.reset()
+        Effects.reset()
+        let voice = makeCoordinator(.typeless)
+        voice.mediaFilter = filter
+        edge(voice, true, at: 0)
+        expect(filter.shouldConsume(up), "NX arrives before HID")
+        edge(voice, false, at: 0.1)
+        expect(filter.shouldConsume(repeated) && filter.shouldConsume(release),
+               "repeats and up after Siri release remain consumed")
+        expect(!filter.shouldConsume(up), "fresh volume press after Siri is local")
+        Effects.now = 1
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        expect(Effects.returnCount == 0, "release drains a pending volume chord before tap detection")
+        filter.reset(retire: true)
+        filter.beginTypelessHold()
+        expect(!filter.shouldConsume(up), "retired callbacks fail open")
+        voice.shutdown()
+    }
+
+    private static func checkInterruptedShortcuts() {
+        for target in [VoiceTarget.doubao, .typeless] {
+            for lostPermission in [false, true] {
+                Effects.reset()
+                let voice = makeCoordinator(target)
+                edge(voice, true, at: 0)
+                if target == .typeless { _ = voice.handleVoiceVolumeButton(.up) }
+                poll(voice, at: 0.3)
+                poll(voice, at: 0.32)
+                expect(!Effects.keyEvents.isEmpty, "fixture has a live shortcut")
+                if lostPermission {
+                    Effects.accessibilityGranted = false
+                    poll(voice, at: 0.33)
+                } else {
+                    voice.abort(reason: "sleep")
+                }
+                let events = Effects.keyEvents
+                for key in [VoiceTriggerKey.function, .leftShift, .space, .rightCommand] {
+                    let edges = events.filter { $0.key == key }
+                    expect(edges.filter(\.isDown).count * 2 == edges.count,
+                           "interrupt releases \(key) without another timer tick")
+                }
+                expect(Effects.captures.isEmpty && Effects.returnCount == 0, "full abort clears audio")
+                poll(voice, at: 3)
+                voice.shutdown()
+                expect(events == Effects.keyEvents, "no stale shortcut follows an interrupt")
+            }
+        }
+    }
+
+    private static func checkAmbiguousRemote() {
+        Effects.reset()
+        let coordinator = makeCoordinator(.doubao)
+        coordinator.handleSiri(pressed: true, serviceID: 0)
+        expect(Effects.captures.isEmpty, "missing Siri source cannot start capture")
+        coordinator.abort(reason: "test")
+        edge(coordinator, true, at: 1)
+        expect(!Effects.captures.isEmpty, "valid single remote can start")
+        coordinator.setAdditionalRemotePresent(true)
+        expect(Effects.captures.isEmpty, "peer arrival stops capture")
+        edge(coordinator, false, at: 1.8)
+        edge(coordinator, true, at: 2)
+        expect(Effects.captures.isEmpty, "ambiguous sources stay silent")
+        edge(coordinator, false, at: 2.8)
+        coordinator.setAdditionalRemotePresent(false)
+        edge(coordinator, true, at: 3)
+        expect(!Effects.captures.isEmpty, "fresh hold after peer removal")
+        coordinator.shutdown()
+    }
+
     static func main() {
+        checkAmbiguousRemote()
+        checkInterruptedShortcuts()
+        checkMediaFilter()
         checkAvailabilityMatrix()
         checkSingleTapAndHoldWhenTypelessIsUnavailable()
         checkExitDuringVoiceThenSwitchAndRecord()
         checkFullAbortStillCancelsGestures()
         guard failures == 0 else { exit(1) }
-        print("✓ production VoiceCoordinator: availability, double tap, single tap, exit and teardown")
+        print("✓ production VoiceCoordinator: availability, double tap, single tap, NX chords, exit and teardown")
     }
 }

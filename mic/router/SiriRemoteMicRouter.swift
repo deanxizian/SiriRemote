@@ -17,12 +17,18 @@ private struct RouterOptions {
     var expectedFrames: Int?
     var quiet = false
     var generation: UInt64 = 0
+    var remoteService: UInt64?
 
     static func parse(_ arguments: [String]) throws -> RouterOptions {
         var options = RouterOptions()
         var index = 0
         while index < arguments.count {
             switch arguments[index] {
+            case "--remote-service":
+                index += 1
+                guard index < arguments.count, let id = UInt64(arguments[index]), id != 0,
+                      options.remoteService == nil else { throw RouterError.usage("invalid remote service") }
+                options.remoteService = id
             case "--generation":
                 index += 1
                 guard index < arguments.count, let generation = UInt64(arguments[index]),
@@ -67,6 +73,9 @@ private struct RouterOptions {
         if options.writeRing && options.generation == 0 {
             throw RouterError.usage("ring writes require Capture's --generation; use --no-ring for offline tests")
         }
+        if options.writeRing && (options.remoteService == nil || options.pklgPath == nil) {
+            throw RouterError.usage("live ring writes require a selected remote and PacketLogger file")
+        }
         return options
     }
 }
@@ -104,7 +113,7 @@ private final class Router {
     private var prebufferedSamples = 0
     private var producerPublished = false
     private var wavSamples: [Int16] = []
-    private var observedVoiceStreams = Set<String>()
+    private let stream: VoiceStreamGuard
     private(set) var stats = RouterStats()
 
     // Three 20 ms packets absorb normal BLE scheduling jitter before CoreAudio begins pulling.
@@ -112,6 +121,7 @@ private final class Router {
 
     init(options: RouterOptions) throws {
         self.options = options
+        stream = VoiceStreamGuard(source: try options.remoteService.map(RemoteVoiceSource.lookup))
         guard let decoder = OpusVoiceDecoder(sampleRate: 48000) else {
             throw RouterError.runtime("could not create the 48 kHz mono Opus decoder")
         }
@@ -131,18 +141,12 @@ private final class Router {
 
     func consume(_ line: String) throws {
         stats.inputLines += 1
-        guard let frame = VoiceFrameParser.parse(line) else { return }
+        guard let frame = VoiceFrameParser.parse(line), try stream.accepts(frame) else { return }
         try consume(frame)
     }
 
     func consume(_ frame: RemoteVoiceFrame) throws {
         stats.voiceFrames += 1
-        let stream = String(format: "%@/ATT-0x%04X",
-                            frame.connectionHandle, frame.attributeHandle)
-        if observedVoiceStreams.insert(stream).inserted, !options.quiet {
-            fputs("SiriRemoteAudioRouter: voice stream \(stream)\n", stderr)
-        }
-
         switch sequenceTracker.observe(frame.sequence) {
         case .duplicate:
             stats.duplicateFrames += 1
@@ -211,7 +215,8 @@ private final class Router {
         }
         defer { close(fd) }
 
-        let extractor = PklgVoiceExtractor()
+        let extractor = PklgVoiceExtractor(stream: stream)
+        var nextCheck = ProcessInfo.processInfo.systemUptime + 0.25
         let bufferSize = 65536
         var buffer = [UInt8](repeating: 0, count: bufferSize)
         var bytesRead = 0
@@ -247,7 +252,15 @@ private final class Router {
             if n > 0 {
                 bytesRead += n
                 let data = Data(bytes: buffer, count: n)
-                for frame in extractor.ingest(data) {
+                if let service = options.remoteService {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now >= nextCheck {
+                        try stream.revalidate(RemoteVoiceSource.lookup(service))
+                        nextCheck = now + 0.25
+                    }
+                }
+                // Verify the entire read before decoding any frames from it.
+                for frame in try extractor.ingest(data) {
                     try consume(frame)
                 }
                 reportProgress()
@@ -289,6 +302,7 @@ private func printUsage() {
       (stdin)            Read `packetlogger convert -s -f nhdr` text lines from a pipe.
 
       --exit-on-eof      With --pklg, stop at end-of-file instead of tailing (offline replay).
+      --remote-service N  HID registry ID of the physical Siri press (live only).
       --generation N    Capture-owned audio lease (required unless --no-ring).
     """)
 }
@@ -351,6 +365,9 @@ enum SiriRemoteMicRouterMain {
         } catch RouterError.help {
             printUsage()
         } catch {
+            // Clear this generation before reporting a source conflict, even
+            // when process exit would skip the router's normal ARC teardown.
+            srm_ring_writer_close()
             fputs("SiriRemoteAudioRouter: \(error)\n", stderr)
             printUsage()
             exit(2)

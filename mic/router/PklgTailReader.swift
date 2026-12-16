@@ -25,6 +25,10 @@
 import Foundation
 
 final class PklgVoiceExtractor {
+    private let stream: VoiceStreamGuard
+
+    init(stream: VoiceStreamGuard = VoiceStreamGuard()) { self.stream = stream }
+
     private static let maximumRecordLength = 1 << 20
     // Bytes read from the file that do not yet form a complete record wait here.
     private var residual = [UInt8]()
@@ -39,7 +43,7 @@ final class PklgVoiceExtractor {
 
     /// Feed freshly-read file bytes; returns any voice frames that completed in this batch.
     /// Safe to call with reads that split records arbitrarily — partial records are retained.
-    func ingest(_ data: Data) -> [RemoteVoiceFrame] {
+    func ingest(_ data: Data) throws -> [RemoteVoiceFrame] {
         if !data.isEmpty { residual.append(contentsOf: data) }
         var frames: [RemoteVoiceFrame] = []
         var offset = 0
@@ -66,10 +70,14 @@ final class PklgVoiceExtractor {
             }
 
             let type = residual[offset + 12]
-            if type == 0x03 {                            // ACL data received
+            if type == 0x01 {
+                if let retired = try stream.boundary(Array(residual[(offset + 13)..<recordEnd])) {
+                    assembling[Int(retired)] = nil
+                }
+            } else if type == 0x03 {                            // ACL data received
                 receivedACLRecords += 1
                 let payload = Array(residual[(offset + 13)..<recordEnd])
-                if let frame = handleAcl(payload) {
+                if let frame = handleAcl(payload), try stream.accepts(frame) {
                     extractedVoiceFrames += 1
                     frames.append(frame)
                 }
@@ -127,6 +135,11 @@ final class PklgVoiceExtractor {
         // L2CAP PDU is complete once we have its 4-byte header plus `l2capLength` payload bytes.
         guard state.buffer.count >= 4 + state.l2capLength else { return nil }
         assembling[handle] = nil
+        // Only the fixed ATT channel at the actual L2CAP boundary is a
+        // candidate. Ignore lookalike bytes embedded in other protocols.
+        guard state.buffer.count == 4 + state.l2capLength, state.buffer.count >= 7,
+              state.buffer[2] == 4, state.buffer[3] == 0, state.buffer[4] == 0x1b
+        else { return nil }
         completedL2CAPPackets += 1
 
         // Reuse the proven extractor: the reassembled PDU is `[len:2][cid=04 00][ATT…]`, so the

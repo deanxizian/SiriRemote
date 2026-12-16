@@ -5,6 +5,7 @@ import Foundation
 /// Once a down is consumed, its repeats and up belong to us too, even after Siri is released.
 public struct MediaKeySuppressionPolicy<Key: Hashable> {
     private var suppressedKeys: Set<Key> = []
+    public var hasSuppressedKeys: Bool { !suppressedKeys.isEmpty }
 
     public init() {}
 

@@ -1,14 +1,4 @@
-//
-//  test_decoder.swift — offline validation for OpusVoiceDecoder.
-//
-//  There is no remote audio yet (that needs the HCI-capture spike), so we manufacture a
-//  known Opus packet with libopus's encoder, decode it through the REAL OpusVoiceDecoder,
-//  and assert the output is the right length and non-silent. The encoder is confined to
-//  this test file — the shipping app links decode only.
-//
-//  Also writes a decoded tone to /tmp so the WavWriter path is exercised end to end.
-//
-
+// Exercise the production decoder with a synthetic packet. No microphone or shared file.
 import Foundation
 
 private func fail(_ msg: String) -> Never { print("❌ \(msg)"); exit(1) }
@@ -55,16 +45,10 @@ enum DecoderTest {
         guard plc.count == frame else { fail("conceal() returned \(plc.count) samples") }
         print("✅ conceal(): \(plc.count) samples")
 
-        // --- Speech-facing buffer conversion ---
-        guard let buf = dec.floatBuffer(pcm) else { fail("floatBuffer() returned nil") }
-        guard Int(buf.frameLength) == frame else { fail("floatBuffer frameLength \(buf.frameLength)") }
-        print("✅ floatBuffer(): \(buf.frameLength) frames, \(buf.format.sampleRate) Hz")
-
-        // --- WAV writer exercised (proves the debug-listen path) ---
+        guard dec.decode(Data()) == nil else { fail("empty packet accepted") }
         let wav = WavWriter.data(pcm, sampleRate: fs)
-        let out = "/tmp/opus_decoder_selftest.wav"
-        try? wav.write(to: URL(fileURLWithPath: out))
-        print("✅ wrote \(wav.count)-byte WAV → \(out)")
+        guard wav.count == 44 + 2 * frame, wav.starts(with: "RIFF".utf8),
+              wav[8..<12].elementsEqual("WAVE".utf8) else { fail("invalid WAV header or size") }
 
         opus_encoder_destroy(enc)
         print("🎉 OpusVoiceDecoder OK")

@@ -38,16 +38,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         remoteInputHandler = input
 
         let touch = TouchHandler(cursorController: cursor)
-        touch.onTwoFingerTap = { [weak cursor] in cursor?.performRightClick() }
         touchHandler = touch
 
         let voice = VoiceCoordinator()
         voiceCoordinator = voice
-        input.onSiriButtonEdge = { [weak voice] pressed in voice?.handleSiri(pressed: pressed) }
+        input.onSiriButtonEdge = { [weak voice] pressed, serviceID in
+            voice?.handleSiri(pressed: pressed, serviceID: serviceID)
+        }
         input.onSiriButtonCancelled = { [weak voice] in voice?.abort(reason: "语音按键已取消") }
         input.onVoiceVolumeButton = { [weak voice] button in
             voice?.handleVoiceVolumeButton(button) ?? false
         }
+        input.onPhysicalButtonStateChanged = { [weak touch] button, down in
+            touch?.physicalButton(button, pressed: down)
+        }
+        input.onPhysicalButtonStateReset = { [weak touch] in touch?.resetPhysicalButtons() }
         input.onButtonActivity = { [weak touch] in touch?.tryReconnectTrackpad() }
 
         let model = SettingsModel(config: config)
@@ -88,25 +93,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func apply(_ config: Config, isReload: Bool) {
         if isReload {
             voiceCoordinator?.abort(reason: "配置已更改")
-            remoteInputHandler?.prepareForConfigurationReload()
+            remoteInputHandler?.releaseAllInput()
         }
         let settings = config.settings
         voiceCoordinator?.setTarget(settings.voiceTarget)
         menuBarManager?.updateVoiceTarget(settings.voiceTarget)
-        touchHandler?.setTouchEnabled(settings.touchEnabled)
-        touchHandler?.cursorSpeed = CGFloat(settings.cursorSpeed)
-        touchHandler?.cursorDeadzone = CGFloat(settings.cursorDeadzone)
-        touchHandler?.accelMin = CGFloat(settings.accelMin)
-        touchHandler?.accelMax = CGFloat(settings.accelMax)
-        touchHandler?.accelLowSpeed = CGFloat(settings.accelLowSpeed)
-        touchHandler?.accelHighSpeed = CGFloat(settings.accelHighSpeed)
-        touchHandler?.accelCurve = CGFloat(settings.accelCurve)
-        touchHandler?.clickRiseThreshold = settings.clickRiseThreshold
-        touchHandler?.pressMoveMax = settings.pressMoveMax
-        touchHandler?.setCircularConfig(settings.circularScroll)
-        touchHandler?.scrollScale = CGFloat(
-            max(80, min(700, settings.circularScroll.pixelsPerRadian * 4))
-        )
+        touchHandler?.apply(settings)
     }
 
     private func reloadConfigFromDisk() {
@@ -127,25 +119,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startRemoteDetection() {
         remoteDetector?.stopDetection()
-        let detector = RemoteDetector { [weak self] event in
-            Task { @MainActor in
-                guard let self else { return }
-                switch event {
-                case .added(let device, _):
-                    self.remoteInputHandler?.setRemoteDevice(device)
-                case .removed(let device, _):
-                    self.remoteInputHandler?.removeRemoteDevice(device)
-                case .reset:
-                    self.remoteInputHandler?.setRemoteDevice(nil)
-                }
-                let connected = event.isConnected
-                self.menuBarManager?.updateConnectionStatus(connected: connected)
-                self.settingsModel?.connected = connected
-                if !connected { self.voiceCoordinator?.abort(reason: "遥控器已断开") }
+        guard let input = remoteInputHandler else { return }
+        let detector = RemoteDetector(openInterface: input.openRemoteInterface) { [weak self] event in
+            // Detection serializes edges on main. Do not enqueue them again across a stop.
+            guard let self else { return }
+            switch event {
+            case .added(let physicalID):
+                self.touchHandler?.start(for: physicalID)
+            case .removed(let device, _):
+                self.remoteInputHandler?.removeRemoteDevice(device)
+            case .reset:
+                self.remoteInputHandler?.removeAllRemoteDevices()
+            }
+            let connected = event.isConnected
+            self.menuBarManager?.updateConnectionStatus(connected: connected)
+            self.settingsModel?.connected = connected
+            if !connected {
+                self.touchHandler?.stop()
+                self.voiceCoordinator?.abort(reason: "遥控器已断开")
             }
         }
-        detector.onSecondRemoteIgnoredChanged = { [weak model = settingsModel] ignored in
-            Task { @MainActor in model?.setSecondRemoteIgnored(ignored) }
+        detector.onSecondRemoteIgnoredChanged = { [weak model = settingsModel, weak voice = voiceCoordinator] ignored in
+            model?.setSecondRemoteIgnored(ignored)
+            voice?.setAdditionalRemotePresent(ignored)
         }
         remoteDetector = detector
         detector.startDetection()
@@ -154,22 +150,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startMediaInterception() {
         mediaKeyInterceptor?.stop()
         let interceptor = MediaKeyInterceptor()
-        interceptor.onMediaKey = { [weak remoteInputHandler] key in
-            remoteInputHandler?.shouldSuppressMediaKey(key) ?? false
-        }
-        interceptor.onVoiceVolumeButton = { [weak voiceCoordinator] button in
-            voiceCoordinator?.handleVoiceVolumeButton(button) ?? false
-        }
-        interceptor.onAccessibilityRevoked = { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                let snapshot = SystemReadiness.snapshot()
-                self.publishReadiness(snapshot)
-                self.suspendInputPipeline(reason: "辅助功能权限已关闭")
-            }
-        }
-        interceptor.start()
+        remoteInputHandler?.mediaFilter = interceptor.filter
+        voiceCoordinator?.mediaFilter = interceptor.filter
+        interceptor.onAccessibilityRevoked = { [weak self] in self?.refreshPermissions() }
         mediaKeyInterceptor = interceptor
+        interceptor.start()
     }
 
     private func installLifecycleObservers() {
@@ -177,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceObservers.append(center.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.suspendInputPipeline(reason: "Mac 正在睡眠")
             }
         })
@@ -284,9 +269,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard snapshot.accessibilityGranted, snapshot.hidInputAvailable else { return }
         guard !inputPipelineActive else { return }
         inputPipelineActive = true
-        touchHandler?.start()
-        startRemoteDetection()
         startMediaInterception()
+        guard inputPipelineActive else { return }
+        startRemoteDetection()
         rmDebug("✅ input pipeline active: \(reason)")
     }
 

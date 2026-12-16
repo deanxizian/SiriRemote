@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 final class MenuBarManager {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()

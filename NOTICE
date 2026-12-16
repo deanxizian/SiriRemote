@@ -9,6 +9,8 @@ SiriRemoteForge
 
 SiriRemote is directly derived from SiriRemoteForge v0.2.0-beta.8, commit
 781a738ef3402c3c5eea5e2faa4ae53c9e4ffbc5.
+Version 0.3.3 also adapts selected input fixes and test fixtures from
+SiriRemoteForge v0.2.0-beta.14. See SOURCE_PROVENANCE.md for the file list.
 
 Copyright (C) 2026 Wenqian Zhang
 SiriRemoteForge is distributed under the GNU General Public License version 3.

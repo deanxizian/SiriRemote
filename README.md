@@ -64,15 +64,15 @@ SiriRemote 只接受 Apple VID `0x004C`、PID `0x0315`。当前版本只接管�
 三个文件：
 
 ```text
-SiriRemote-0.3.2-Full-Setup.pkg
-SiriRemote-0.3.2-Complete-Uninstall.pkg
-SiriRemote-0.3.2-SHA256SUMS.txt
+SiriRemote-0.3.3-Full-Setup.pkg
+SiriRemote-0.3.3-Complete-Uninstall.pkg
+SiriRemote-0.3.3-SHA256SUMS.txt
 ```
 
 先在下载目录核对校验和：
 
 ```sh
-shasum -a 256 -c SiriRemote-0.3.2-SHA256SUMS.txt
+shasum -a 256 -c SiriRemote-0.3.3-SHA256SUMS.txt
 ```
 
 两个 PKG 均显示 `OK` 后再安装 Full Setup。PKG 使用
@@ -81,8 +81,8 @@ shasum -a 256 -c SiriRemote-0.3.2-SHA256SUMS.txt
 公证；若 macOS 阻止打开，请在尝试打开后进入“系统设置 → 隐私与安全”，在“安全性”中
 选择“仍要打开”并完成管理员验证。不要关闭 Gatekeeper，也不要清除文件隔离属性。
 
-升级请直接安装完整包，无需先卸载，现有配置保留。0.2.0 起更新了 App、Capture、路由器
-和音频驱动之间的协议，从 0.1.0 升级不能只替换 App；安装期间系统音频会短暂重启。
+从 0.3.2 或更早版本升级，请直接安装 **Full Setup** 完整包。无需先卸载，现有配置会保留。
+0.3.3 的采集服务和音频路由器需要配套更新。安装期间系统音频会短暂重启。
 
 安装包会安装以下本项目组件：
 
@@ -90,7 +90,8 @@ shasum -a 256 -c SiriRemote-0.3.2-SHA256SUMS.txt
 /Applications/SiriRemote.app
 /Library/Audio/Plug-Ins/HAL/SiriRemoteAudio.driver
 /Library/Application Support/SiriRemote/
-/Library/LaunchDaemons/com.deanxi.siriremote.capture.plist
+/Applications/SiriRemote.app/Contents/Library/LaunchServices/SiriRemoteCapture
+/Applications/SiriRemote.app/Contents/Library/LaunchDaemons/com.deanxi.siriremote.capture.plist
 ```
 
 关闭主窗口后应用仍在菜单栏运行；从菜单栏重新打开，或用 Command-Q 完全退出。
@@ -210,6 +211,8 @@ PacketLogger 只记录蓝牙 HCI 数据；SiriRemote 重组 ACL/L2CAP/ATT Notifi
 安静窗口（收尾上限 300 ms），再最多等待 750 ms 排空音频。收尾时再次按住 Siri 会保留
 这次按下，上一句结束后接续新会话；新旧音频按 generation 隔离。
 
+从 0.3.3 起，App 将按下 Siri 的 HID 接口编号交给采集链路。连接多只 A2854 时仍可用已选中的遥控器操作按键和触摸，但会暂停语音。断开其他遥控器后重新长按 Siri 即可。若同一会话中出现无法区分的语音流或活动连接被复用，当前采集会结束。
+
 ### 后台组件
 
 | 组件 | 作用 | 空闲行为 |
@@ -225,8 +228,9 @@ PacketLogger 只记录蓝牙 HCI 数据；SiriRemote 重组 ACL/L2CAP/ATT Notifi
 若系统要求重新授权，请在“系统设置 → 通用 → 登录项与扩展”允许 SiriRemote，权限页也会
 显示对应入口。系统可能暂时保留旧的开发者名称记录，等待 macOS 清理即可，无需重置其他 App 的后台记录。
 
-PacketLogger 和音频路由器只在真实 Siri 语音会话有 demand 时启动。仅仅打开语音工具、枚举
-虚拟麦克风或保持 SiriRemote 空闲，不应启动采集链路。
+Capture 启动后短暂预热一次 PacketLogger。之后仅在 Siri 会话中运行 PacketLogger 和音频路由器。App 每约 250 毫秒确认一次当前采集会话。连续 1.5 秒没有收到有效确认时，后台服务会使音频失效并停止子进程。
+
+PacketLogger 仍使用会话临时文件。系统级 `HCIFileTraces` 持续记录是单独的设置。0.3.3 不会主动开启它，安装前已启用或无法确认原状态时保留系统现状。
 
 ## 权限与异常恢复
 
@@ -290,7 +294,7 @@ pgrep -fl 'SiriRemote|packetlogger|SiriRemoteAudioRouter|SiriRemoteCapture'
 双击：
 
 ```text
-SiriRemote-0.3.2-Complete-Uninstall.pkg
+SiriRemote-0.3.3-Complete-Uninstall.pkg
 ```
 
 卸载包会删除 SiriRemote App、HAL 驱动、Capture 服务、LaunchDaemon、当前控制台用户的
@@ -305,19 +309,21 @@ SiriRemote-0.3.2-Complete-Uninstall.pkg
 ### 完整本地安装包
 
 ```sh
-dist/build-release.sh 0.3.2
+dist/build-release.sh 0.3.3
 ```
 
-该命令会运行 Core、实际语音协调器及按键编码回归，构建 App、路由器、HAL 和 Capture 服务，完成签名、打包与
+该命令会运行 Core、HID 与触控回放、语音协调器和按键编码回归，构建 App、路由器、HAL 和 Capture 服务，完成签名、打包与
 内容审计。输出位于 `dist/out/`：
 
 ```text
-SiriRemote-0.3.2-Full-Setup.pkg
-SiriRemote-0.3.2-Complete-Uninstall.pkg
-SiriRemote-0.3.2-SHA256SUMS.txt
+SiriRemote-0.3.3-Full-Setup.pkg
+SiriRemote-0.3.3-Complete-Uninstall.pkg
+SiriRemote-0.3.3-SHA256SUMS.txt
 ```
 
 ### 本机开发验证
+
+从 0.3.2 首次升级到 0.3.3 时，请先用完整安装包更新音频组件。此次升级会重启 CoreAudio。之后只有 App 或兼容的内嵌服务改动时，可使用下面的开发入口。
 
 ```sh
 ./script/build_and_run.sh --verify

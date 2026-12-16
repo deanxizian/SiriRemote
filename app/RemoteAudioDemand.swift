@@ -5,9 +5,10 @@ final class RemoteAudioDemand {
     private var session: UInt64?
 
     @discardableResult
-    func begin(session: UInt64) -> Bool {
+    func begin(session: UInt64, serviceID: UInt64) -> Bool {
+        guard serviceID != 0, srm_capture_set_active(1, session, serviceID) == 0 else { return false }
         self.session = session
-        return srm_capture_set_active(1, session) == 0
+        return true
     }
 
     func seal(session: UInt64, endFrame: UInt64) {
@@ -17,11 +18,11 @@ final class RemoteAudioDemand {
 
     func end(session: UInt64) {
         guard self.session == session else { return }
-        _ = srm_capture_set_active(0, session)
+        _ = srm_capture_set_active(0, session, 0)
         self.session = nil
     }
 
     deinit {
-        if let session { _ = srm_capture_set_active(0, session) }
+        if let session { _ = srm_capture_set_active(0, session, 0) }
     }
 }

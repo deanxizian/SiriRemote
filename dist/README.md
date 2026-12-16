@@ -1,9 +1,13 @@
 # Local packages
 
-Build and verify every component, then create both packages:
+Upgrade 0.3.2 to 0.3.3 with Full Setup. The new Capture service passes a physical HID
+registry ID to Router. An old Router cannot accept that argument. The App-only script checks
+for the updated audio components before replacing the installed App.
+
+Build and verify all components and both packages with the release script.
 
 ```sh
-dist/build-release.sh 0.3.2
+dist/build-release.sh 0.3.3
 ```
 
 Artifacts are written to `dist/out/`:
@@ -15,7 +19,7 @@ Artifacts are written to `dist/out/`:
 To repeat the package-content and signature audit without rebuilding, pass the same version:
 
 ```sh
-dist/audit-package.sh 0.3.2
+dist/audit-package.sh 0.3.3
 ```
 
 The setup package installs only:

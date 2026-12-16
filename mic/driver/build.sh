@@ -1,22 +1,18 @@
 #!/bin/bash
 # Build the "Siri Remote Mic" CoreAudio HAL plug-in (an AudioServerPlugIn bundle).
 # No Xcode project needed — a HAL plug-in is just a bundle with a compiled dylib.
-# Source is the Siri Remote Mic fork; our config is injected with -include.
 set -euo pipefail
+umask 022
 cd "$(dirname "$0")"
+source "../../script/build_settings.sh"
 
 SDK="$(xcrun --show-sdk-path --sdk macosx)"
 DRIVER="SiriRemoteAudio.driver"
 EXE="SiriRemoteAudio"
 CAPTURE_APP="SiriRemoteMicCaptureTest.app"
 MACOS_MIN="${SIRIREMOTE_MACOS_MIN:-13.0}"
-DRIVER_VERSION="${SIRIREMOTE_VERSION:-0.3.2}"
-BUILD_NUMBER="${SIRIREMOTE_BUILD_NUMBER:-26}"
-DRIVER_SIGN_IDENTITY="${SIRIREMOTE_SIGN_IDENTITY:-Developer ID Application: ZIAN XI (96M7FW2XLU)}"
-# Optional stable signing identity for the capture-test app (keeps its microphone TCC grant across
-# rebuilds). Set SRM_CAPTURE_SIGN_IDENTITY to your own "Apple Development: …" identity; unset → ad-hoc.
-CAPTURE_SIGN_IDENTITY="${SRM_CAPTURE_SIGN_IDENTITY:-}"
-
+DRIVER_VERSION="${SIRIREMOTE_VERSION:-$SOURCE_VERSION}"
+BUILD_NUMBER="${SIRIREMOTE_BUILD_NUMBER:-$SOURCE_BUILD}"
 if ! [[ "$DRIVER_VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
     echo "invalid SIRIREMOTE_VERSION: $DRIVER_VERSION" >&2
     exit 2
@@ -32,6 +28,7 @@ mkdir -p "$DRIVER/Contents/MacOS"
 mkdir -p "$CAPTURE_APP/Contents/MacOS"
 cp Info.plist "$DRIVER/Contents/Info.plist"
 cp CaptureTest-Info.plist "$CAPTURE_APP/Contents/Info.plist"
+chmod 644 "$DRIVER/Contents/Info.plist" "$CAPTURE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $DRIVER_VERSION" \
     "$DRIVER/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" \
@@ -45,7 +42,6 @@ clang -bundle -O2 \
     -Wall -Wextra -Werror \
     -isysroot "$SDK" \
     -mmacosx-version-min="$MACOS_MIN" \
-    -include SiriRemoteMic.config.h \
     SiriRemoteMic.c \
     -framework CoreFoundation -framework CoreAudio -framework Accelerate \
     -o "$DRIVER/Contents/MacOS/$EXE"
@@ -64,38 +60,14 @@ clang -O2 -Wall -Wextra -Werror -isysroot "$SDK" srm_io_sim.c \
     -framework CoreFoundation -framework CoreAudio \
     -o srm_io_sim
 
-# The product's system components share one Developer ID identity and opt into the hardened
-# runtime. Fail closed: silently switching identity would make upgrades and trust diagnostics
-# nondeterministic.
-CODE_SIGN_TIMESTAMP="${SIRIREMOTE_CODESIGN_TIMESTAMP:-none}"
-case "$CODE_SIGN_TIMESTAMP" in
-    none) CODE_SIGN_TIMESTAMP_ARGS=(--timestamp=none) ;;
-    secure) CODE_SIGN_TIMESTAMP_ARGS=(--timestamp) ;;
-    *)
-        echo "SIRIREMOTE_CODESIGN_TIMESTAMP must be 'none' or 'secure'" >&2
-        exit 2
-        ;;
-esac
 if [ "${SIRIREMOTE_COMPILE_ONLY:-0}" != "1" ]; then
-security find-identity -v -p codesigning | grep -Fq "\"$DRIVER_SIGN_IDENTITY\"" || {
-    echo "required signing identity is unavailable: $DRIVER_SIGN_IDENTITY" >&2
-    exit 1
-}
-codesign --force --options runtime "${CODE_SIGN_TIMESTAMP_ARGS[@]}" \
-    --sign "$DRIVER_SIGN_IDENTITY" "$DRIVER"
-if [ -n "$CAPTURE_SIGN_IDENTITY" ] && security find-identity -v -p codesigning | grep -Fq "\"$CAPTURE_SIGN_IDENTITY\""; then
-    codesign --force --sign "$CAPTURE_SIGN_IDENTITY" "$CAPTURE_APP"
-    echo "✓ capture test signed with stable development identity"
-else
-    codesign --force --sign - "$CAPTURE_APP"
-    echo "! capture test ad-hoc signed (set SRM_CAPTURE_SIGN_IDENTITY for stable TCC identity)"
+    sign_component "$DRIVER"
+    # The standalone microphone test is never shipped. Fail closed for it too.
+    capture_identity="${SRM_CAPTURE_SIGN_IDENTITY:-$SIGN_IDENTITY}"
+    require_identity codesigning "$capture_identity"
+    /usr/bin/codesign --force --sign "$capture_identity" "$CAPTURE_APP"
 fi
-fi
-
 echo "✓ built $DRIVER"
-if [ "${SIRIREMOTE_COMPILE_ONLY:-0}" != "1" ]; then
-    codesign --verify --strict "$DRIVER"
-fi
 "./srm_driver_contract_test" "$DRIVER/Contents/MacOS/$EXE"
 # coreaudiod-style IO simulation: proves stereo ReadInput continuity, idempotency under a second
 # client, resync recovery, clean silence with no A2854 producer, and no unrelated-source leakage.
@@ -104,7 +76,7 @@ fi
 LIFECYCLE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/siriremote-hal-test.XXXXXX")"
 trap '/bin/rm -rf "$LIFECYCLE_DIR"' EXIT
 clang -bundle -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-    -include SiriRemoteMic.config.h SiriRemoteMic.c \
+    SiriRemoteMic.c \
     -framework CoreFoundation -framework CoreAudio -framework Accelerate \
     -o "$LIFECYCLE_DIR/SiriRemoteAudio"
 clang -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \

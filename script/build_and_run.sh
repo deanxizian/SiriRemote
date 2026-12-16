@@ -4,8 +4,8 @@ set -Eeuo pipefail
 MODE="${1:-run}"
 APP_NAME="SiriRemote"
 BUNDLE_ID="com.deanxi.siriremote"
-STABLE_SIGN_IDENTITY="Developer ID Application: ZIAN XI (96M7FW2XLU)"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/script/build_settings.sh"
 STAGE_DIR="$ROOT_DIR/dist/local"
 STAGE_APP="$STAGE_DIR/SiriRemote.app"
 LIVE_APP="/Applications/SiriRemote.app"
@@ -20,11 +20,6 @@ case "$MODE" in
         exit 2
         ;;
 esac
-
-identity_available() {
-    /usr/bin/security find-identity -v -p codesigning \
-        | /usr/bin/grep -Fq "\"$STABLE_SIGN_IDENTITY\""
-}
 
 signature_info() {
     /usr/bin/codesign -d --verbose=4 "$1" 2>&1
@@ -57,34 +52,39 @@ verify_single_live_process() {
     return 1
 }
 
-if ! identity_available; then
-    echo "required stable signing identity is unavailable: $STABLE_SIGN_IDENTITY" >&2
+if ! require_identity codesigning "$STABLE_SIGN_IDENTITY"; then
     echo "the installed App was not stopped or replaced" >&2
     exit 1
 fi
 
-# PackageKit compares the incoming App bundle version with the installed one. Reusing the source
-# template's 0.1.0 (1) can report a successful package transaction while leaving a newer live App
-# untouched. Keep the installed marketing version and advance only the local build number so every
-# verified development build is an actual upgrade.
-LOCAL_VERSION="${SIRIREMOTE_VERSION:-0.1.0}"
-LOCAL_BUILD_NUMBER="${SIRIREMOTE_BUILD_NUMBER:-1}"
-if [ -f "$LIVE_INFO" ]; then
-    if [ -z "${SIRIREMOTE_VERSION:-}" ]; then
-        LOCAL_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
-            "$LIVE_INFO")"
-    fi
-    if [ -z "${SIRIREMOTE_BUILD_NUMBER:-}" ]; then
-        installed_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$LIVE_INFO")"
-        case "$installed_build" in
-            ''|*[!0-9]*) echo "invalid installed SiriRemote build number: $installed_build" >&2; exit 1 ;;
-        esac
+# Capture now passes the physical HID interface to Router. A pre-0.3.3
+# installation cannot accept this protocol. Do not silently restart CoreAudio.
+DRIVER_INFO="/Library/Audio/Plug-Ins/HAL/SiriRemoteAudio.driver/Contents/Info.plist"
+driver_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DRIVER_INFO" 2>/dev/null || true)"
+if ! [[ "$driver_build" =~ ^[0-9]+$ ]] || [ "$driver_build" -lt 29 ]; then
+    echo "This machine requires SiriRemote 0.3.3 Full Setup before App-only development updates." >&2
+    exit 1
+fi
+
+# Use the checked-out marketing version. Keep local rebuilds monotonically
+# increasing even when a previous test build is newer than the source template.
+LOCAL_VERSION="${SIRIREMOTE_VERSION:-$SOURCE_VERSION}"
+LOCAL_BUILD_NUMBER="${SIRIREMOTE_BUILD_NUMBER:-$SOURCE_BUILD}"
+if [ -f "$LIVE_INFO" ] && [ -z "${SIRIREMOTE_BUILD_NUMBER:-}" ]; then
+    installed_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$LIVE_INFO")"
+    case "$installed_build" in
+        ''|*[!0-9]*) echo "invalid installed SiriRemote build number: $installed_build" >&2; exit 1 ;;
+    esac
+    if [ "$installed_build" -ge "$LOCAL_BUILD_NUMBER" ]; then
         LOCAL_BUILD_NUMBER="$((installed_build + 1))"
     fi
 fi
 
 (cd "$ROOT_DIR/SiriRemoteCore" && /usr/bin/swift test)
 /bin/bash "$ROOT_DIR/script/test_button_events.sh"
+/bin/bash "$ROOT_DIR/script/test_input_replay.sh"
+/bin/bash "$ROOT_DIR/script/test_config_store.sh"
+/bin/bash "$ROOT_DIR/script/test_uninstall_paths.sh"
 /bin/bash "$ROOT_DIR/script/test_voice_coordinator.sh"
 /bin/bash "$ROOT_DIR/script/test_capture_bootstrap.sh"
 /bin/bash "$ROOT_DIR/script/test_capture_service.sh"
@@ -150,6 +150,12 @@ else
         "do shell script \"/usr/sbin/installer -pkg $INSTALL_PKG -target /\" with administrator privileges"
 fi
 verify_local_bundle "$LIVE_APP"
+if [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$LIVE_INFO")" != "$app_version" ] ||
+   [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$LIVE_INFO")" != "$app_build" ] ||
+   ! /usr/bin/cmp -s "$STAGE_APP/Contents/MacOS/SiriRemote" "$LIVE_BINARY"; then
+    echo "installed App does not match the verified build $app_version ($app_build)" >&2
+    exit 1
+fi
 
 # postinstall has verified and relaunched the installed App. Keep that single UI process in the
 # ordinary handoff; debug/log modes below still need their own foreground launch.

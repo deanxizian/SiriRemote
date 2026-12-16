@@ -1,10 +1,12 @@
 #!/bin/bash
 set -Eeuo pipefail
+umask 022
 cd "$(dirname "$0")/.."
+source "script/build_settings.sh"
 export COPYFILE_DISABLE=1
 
 ROOT="$PWD"
-VERSION="${1:-0.3.2}"
+VERSION="${1:-$SOURCE_VERSION}"
 APP_SOURCE="${SIRIREMOTE_APP_PATH:-$ROOT/app/SiriRemote.app}"
 OUTPUT_NAME="${SIRIREMOTE_PACKAGE_OUTPUT_NAME:-out}"
 [[ "$OUTPUT_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || exit 2
@@ -23,18 +25,6 @@ UNINSTALL_PKG="$OUT/$UNINSTALL_NAME"
 FULL_UNSIGNED_PKG="$WORK/$RELEASE_PREFIX-Full-Setup-unsigned.pkg"
 UNINSTALL_UNSIGNED_PKG="$WORK/$RELEASE_PREFIX-Complete-Uninstall-unsigned.pkg"
 MACOS_MIN="${SIRIREMOTE_MACOS_MIN:-13.0}"
-INSTALLER_HELPER_SIGN_IDENTITY="${SIRIREMOTE_SIGN_IDENTITY:-Developer ID Application: ZIAN XI (96M7FW2XLU)}"
-INSTALLER_SIGN_IDENTITY="${SIRIREMOTE_INSTALLER_SIGN_IDENTITY:-Developer ID Installer: ZIAN XI (96M7FW2XLU)}"
-CODE_SIGN_TIMESTAMP="${SIRIREMOTE_CODESIGN_TIMESTAMP:-none}"
-
-case "$CODE_SIGN_TIMESTAMP" in
-    none) CODE_SIGN_TIMESTAMP_ARGS=(--timestamp=none) ;;
-    secure) CODE_SIGN_TIMESTAMP_ARGS=(--timestamp) ;;
-    *)
-        echo "SIRIREMOTE_CODESIGN_TIMESTAMP must be 'none' or 'secure'" >&2
-        exit 2
-        ;;
-esac
 
 [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || {
     echo "package version must be numeric: $VERSION" >&2
@@ -47,11 +37,7 @@ need "$ROOT/mic/driver/SiriRemoteAudio.driver"
 need "$ROOT/mic/router/SiriRemoteAudioRouter"
 need "$APP_SOURCE/Contents/Library/LaunchServices/SiriRemoteCapture"
 need "$APP_SOURCE/Contents/Library/LaunchDaemons/com.deanxi.siriremote.capture.plist"
-/usr/bin/security find-identity -v -p basic \
-    | /usr/bin/grep -Fq "\"$INSTALLER_SIGN_IDENTITY\"" || {
-    echo "required Installer signing identity is unavailable: $INSTALLER_SIGN_IDENTITY" >&2
-    exit 1
-}
+require_identity basic "$INSTALLER_SIGN_IDENTITY"
 
 /bin/rm -rf "$WORK" "$OUT"
 /bin/mkdir -p "$FULL_ROOT/Applications" \
@@ -73,6 +59,8 @@ need "$APP_SOURCE/Contents/Library/LaunchDaemons/com.deanxi.siriremote.capture.p
     "$FULL_ROOT/Library/Application Support/SiriRemote/Legal/BlackHole-LICENSE.txt"
 /bin/cp "$ROOT/mic/router/Opus-LICENSE.txt" \
     "$FULL_ROOT/Library/Application Support/SiriRemote/Legal/Opus-LICENSE.txt"
+/bin/chmod 644 "$FULL_ROOT/Library/Application Support/SiriRemote/Legal/"*
+/bin/chmod 755 "$FULL_ROOT/Library/Application Support/SiriRemote/SiriRemoteAudioRouter"
 
 # PackageKit otherwise serializes Finder/provenance xattrs as AppleDouble `._*` payload files.
 # They are not product content and are not part of any code signature.
@@ -114,10 +102,8 @@ xcrun clang -O2 -Wall -Wextra -Werror \
     -mmacosx-version-min="$MACOS_MIN" "$ROOT/dist/process_verifier.c" \
     -o "$FULL_SCRIPTS/SiriRemoteProcessVerifier"
 "$FULL_SCRIPTS/SiriRemoteCoreAudioWatchdog" --self-test
-/usr/bin/codesign --force --options runtime "${CODE_SIGN_TIMESTAMP_ARGS[@]}" \
-    --sign "$INSTALLER_HELPER_SIGN_IDENTITY" "$FULL_SCRIPTS/SiriRemoteCoreAudioWatchdog"
-/usr/bin/codesign --force --options runtime "${CODE_SIGN_TIMESTAMP_ARGS[@]}" \
-    --sign "$INSTALLER_HELPER_SIGN_IDENTITY" "$FULL_SCRIPTS/SiriRemoteProcessVerifier"
+sign_component "$FULL_SCRIPTS/SiriRemoteCoreAudioWatchdog"
+sign_component "$FULL_SCRIPTS/SiriRemoteProcessVerifier"
 xcrun clang -O2 -Wall -Wextra -Werror "$ROOT/dist/shm_cleanup.c" \
     -o "$UNINSTALL_SCRIPTS/SiriRemoteShmCleanup"
 /bin/chmod 755 "$FULL_SCRIPTS/preinstall" "$FULL_SCRIPTS/postinstall" \

@@ -11,12 +11,12 @@ import Foundation
 import IOKit
 import IOKit.hid
 
+@MainActor
 final class RemoteInputHandler {
     private var devices: [IOHIDDevice] = []
     private var deviceSources: [IOHIDDevice: String] = [:]
     private var buttonState = MultiRemoteButtonState<String, String>()
     private var acceptingInput = false
-    private let mediaController = MediaController()
     private let appSwitcher = AppSwitcherKeyLatch()
     private var fixedButtons = FixedButtonHoldState()
     private let heldOutput = HeldButtonOutput(post: HeldButtonEmitter.post)
@@ -25,7 +25,7 @@ final class RemoteInputHandler {
     var onButtonActivity: (() -> Void)?
     var onPhysicalButtonStateChanged: ((_ rawName: String, _ pressed: Bool) -> Void)?
     var onPhysicalButtonStateReset: (() -> Void)?
-    var onSiriButtonEdge: ((_ pressed: Bool) -> Void)?
+    var onSiriButtonEdge: ((_ pressed: Bool, _ serviceID: UInt64) -> Void)?
     var onSiriButtonCancelled: (() -> Void)?
     /// True consumes a remote volume press as a voice-mode chord, without changing system volume.
     var onVoiceVolumeButton: ((VoiceVolumeButton) -> Bool)?
@@ -34,46 +34,40 @@ final class RemoteInputHandler {
     private var suppressedInitialButtons: [String: Set<String>] = [:]
     private static let initialPressSuppressionWindowNanoseconds: UInt64 = 750_000_000
 
-    private static var touchGuardDeadlineNanos: UInt64 = 0
-    static var touchGuardDuration: Double = 0.2
-    static var isTouchGuarded: Bool {
-        DispatchTime.now().uptimeNanoseconds < touchGuardDeadlineNanos
-    }
-    static func armTouchGuard(_ seconds: Double = touchGuardDuration) {
-        touchGuardDeadlineNanos = DispatchTime.now().uptimeNanoseconds
-            &+ UInt64(seconds * 1_000_000_000)
-    }
-    private static let onGlassButtons: Set<String> =
-        ["ringUp", "ringDown", "ringLeft", "ringRight", "select"]
+    var mediaFilter: MediaKeyFilter?
 
     // MARK: - HID interface lifetime
 
-    func setRemoteDevice(_ device: IOHIDDevice?) {
-        guard let device else {
-            acceptingInput = false
-            releaseAllInput()
-            for opened in devices { close(opened) }
-            devices.removeAll()
-            deviceSources.removeAll()
-            initialPressSuppressionDeadline.removeAll()
-            suppressedInitialButtons.removeAll()
-            return
-        }
-        guard !devices.contains(where: { $0 == device }) else { return }
+    func removeAllRemoteDevices() {
+        acceptingInput = false
+        releaseAllInput()
+        for device in devices { close(device) }
+        devices.removeAll()
+        deviceSources.removeAll()
+        initialPressSuppressionDeadline.removeAll()
+        suppressedInitialButtons.removeAll()
+    }
+
+    func openRemoteInterface(_ device: IOHIDDevice) -> Bool {
+        if deviceSources[device] != nil { return true }
 
         let usagePage = property(device, kIOHIDPrimaryUsagePageKey) ?? -1
-        let shouldSeize = usagePage != 0x20
+        // An exclusive digitizer open can cut off the system multitouch feed even
+        // when immediately closed. Keep it and the sensor page shared.
+        var shouldSeize = usagePage != kHIDPage_Digitizer && usagePage != 0x20
         let requested = IOOptionBits(
             shouldSeize ? kIOHIDOptionsTypeSeizeDevice : kIOHIDOptionsTypeNone
         )
         var result = IOHIDDeviceOpen(device, requested)
         if result != kIOReturnSuccess, shouldSeize {
             rmDebug(String(format: "⚠️ seize failed 0x%X; retrying non-exclusive", result))
+            shouldSeize = false
             result = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
         }
         guard result == kIOReturnSuccess else {
-            rmDebug(String(format: "⚠️ HID open failed 0x%X", result))
-            return
+            rmDebug(String(format: "⚠️ A2854 HID open failed 0x%X usage=0x%X/0x%X", result,
+                           usagePage, property(device, kIOHIDPrimaryUsageKey) ?? -1))
+            return false
         }
 
         // Button ownership is per HID interface, not per physical remote. A2854 mirrors some
@@ -92,12 +86,12 @@ final class RemoteInputHandler {
             device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue
         )
         rmDebug(String(
-            format: "%@ A2854 interface usage=0x%X/0x%X source=%@",
+            format: "%@ A2854 interface usage=0x%X/0x%X",
             shouldSeize ? "🔒 opened" : "🔓 opened non-exclusive",
             usagePage,
-            property(device, kIOHIDPrimaryUsageKey) ?? -1,
-            source
+            property(device, kIOHIDPrimaryUsageKey) ?? -1
         ))
+        return true
     }
 
     func removeRemoteDevice(_ device: IOHIDDevice) {
@@ -134,12 +128,16 @@ final class RemoteInputHandler {
         IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
     }
 
-    private func remoteInterfaceID(for device: IOHIDDevice) -> String {
+    private func registryID(for device: IOHIDDevice) -> UInt64 {
         let service = IOHIDDeviceGetService(device)
-        var registryID: UInt64 = 0
-        if service != 0 {
-            _ = IORegistryEntryGetRegistryEntryID(service, &registryID)
-        }
+        var id: UInt64 = 0
+        guard service != 0, IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS
+        else { return 0 }
+        return id
+    }
+
+    private func remoteInterfaceID(for device: IOHIDDevice) -> String {
+        let registryID = registryID(for: device)
         if registryID != 0 { return "registry-entry:\(registryID)" }
 
         // A registry entry ID is present on real IOHID devices. Keep a deterministic fallback for
@@ -167,13 +165,17 @@ final class RemoteInputHandler {
         let usage = IOHIDElementGetUsage(element)
         guard let button = identifyButton(page: usagePage, usage: usage) else { return }
 
-        onButtonActivity?()
+        // Publish key ownership before scanning for a reconnected touch surface.
+        defer { onButtonActivity?() }
         let pressed = IOHIDValueGetIntegerValue(value) == 1
         let transition = buttonState.update(source: source, button: button, pressed: pressed)
         if button == "mute" || button == "playPause" {
             rmDebug("🎮 HID \(button) value=\(IOHIDValueGetIntegerValue(value)) edge=\(transition)")
         }
         guard transition != .duplicate else { return }
+        // Even a wake-up press that must not send Return is still a physical
+        // click. Cancel its touch output before suppressing either edge.
+        if transition != .sourceOnly { onPhysicalButtonStateChanged?(button, pressed) }
 
         if pressed, let deadline = initialPressSuppressionDeadline.removeValue(forKey: source),
            DispatchTime.now().uptimeNanoseconds <= deadline {
@@ -193,13 +195,13 @@ final class RemoteInputHandler {
         }
         guard transition != .sourceOnly else { return }
 
-        onPhysicalButtonStateChanged?(button, pressed)
         if button == "siri" {
-            onSiriButtonEdge?(pressed)
+            // Bind capture to the interface that actually supplied the Siri down.
+            // An unavailable registry ID disables audio only, never tap arbitration.
+            onSiriButtonEdge?(pressed, pressed ? registryID(for: sourceDevice) : 0)
             return
         }
 
-        if pressed, Self.onGlassButtons.contains(button) { Self.armTouchGuard() }
         routeFixedButton(button, pressed: pressed)
     }
 
@@ -239,6 +241,7 @@ final class RemoteInputHandler {
         } else {
             commands = fixedButtons.release(button, at: now, cancelled: cancelled)
         }
+        if button.hasNativeMediaEvent { mediaFilter?.update(fixedButtons) }
         for command in commands { perform(command) }
         scheduleRepeat()
     }
@@ -300,11 +303,9 @@ final class RemoteInputHandler {
         case .select:
             // A real physical release emits Return once. A light surface tap remains a mouse
             // click in TouchHandler and is governed solely by settings.touchEnabled.
-            FixedKeyEmitter.tap(.enter)
-        case .playPause:
-            mediaController.sendMediaKey(.playPause)
-        case .mute:
-            mediaController.sendMediaKey(.mute)
+            FixedKeyEmitter.sendReturn()
+        case .playPause, .mute:
+            FixedKeyEmitter.tapMedia(button)
         default:
             break
         }
@@ -319,38 +320,18 @@ final class RemoteInputHandler {
         heldOutput.end(.ringRight)
     }
 
-    /// Suppress the remote's native media stream for its entire hold, not just the first 300 ms.
-    func shouldSuppressMediaKey(_ key: MediaKeyInterceptor.MediaKeyType) -> Bool {
-        let button: FixedRemoteButton
-        switch key {
-        case .mute: button = .mute
-        case .playPause: button = .playPause
-        case .volumeUp: button = .volumeUp
-        case .volumeDown: button = .volumeDown
-        case .next, .previous: return false
-        }
-        return fixedButtons.suppressesNativeMedia(button, at: ProcessInfo.processInfo.systemUptime)
-    }
-
     // MARK: - Teardown
-
-    func prepareForConfigurationReload() {
-        cancelAllInput()
-    }
-
-    func cancelAllInput() {
-        releaseAllInput()
-    }
 
     func suspendInput() {
         acceptingInput = false
         releaseAllInput()
     }
 
-    private func releaseAllInput() {
+    func releaseAllInput() {
         if buttonState.heldButtons.contains("siri") { onSiriButtonCancelled?() }
         stopRepeating()
         for command in fixedButtons.reset() { perform(command) }
+        mediaFilter?.reset()
         heldOutput.releaseAll()
         _ = appSwitcher.end()
         buttonState.removeAll()
@@ -398,7 +379,9 @@ private func inputValueCallback(
 ) {
     guard result == kIOReturnSuccess, let context else { return }
     _ = sender
-    Unmanaged<RemoteInputHandler>.fromOpaque(context)
-        .takeUnretainedValue()
-        .handleInputValue(value)
+    MainActor.assumeIsolated {
+        Unmanaged<RemoteInputHandler>.fromOpaque(context)
+            .takeUnretainedValue()
+            .handleInputValue(value)
+    }
 }

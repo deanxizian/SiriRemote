@@ -545,6 +545,25 @@ static void check_object_graph(AudioServerPlugInDriverRef driver)
                         kAudioObjectPropertyScopeOutput, values, 8);
     check_exact_list("output streams", values, count, NULL, 0);
 
+    const AudioObjectID inputControls[] = { kObjectID_Volume_Input_Master, kObjectID_Mute_Input_Master };
+    count = object_list(driver, kObjectID_Device, kAudioObjectPropertyControlList,
+                        kAudioObjectPropertyScopeInput, values, 8);
+    check_exact_list("input controls", values, count, inputControls, 2);
+    count = object_list(driver, kObjectID_Device, kAudioObjectPropertyControlList,
+                        kAudioObjectPropertyScopeOutput, values, 8);
+    check_exact_list("output controls", values, count, NULL, 0);
+
+    const AudioObjectPropertyAddress controls = {
+        kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    UInt32 written = 0;
+    values[1] = 0xABCDEF;
+    OSStatus partial = (*driver)->GetPropertyData(
+        driver, kObjectID_Device, 0, &controls, 0, NULL, sizeof(AudioObjectID), &written, values);
+    CHECK(partial == noErr && written == sizeof(AudioObjectID) &&
+          values[0] == kObjectID_Volume_Input_Master && values[1] == 0xABCDEF,
+          "truncated control list must fit the supplied buffer");
+
     CHECK(object_owner(driver, kObjectID_Device) == kObjectID_PlugIn,
           "device owner is not plug-in");
     for (UInt32 index = 0; index < 4; ++index)
@@ -720,6 +739,9 @@ static void check_io_contract(AudioServerPlugInDriverRef driver)
 
     status = (*driver)->StopIO(driver, kObjectID_Device, 1);
     CHECK(status == noErr, "StopIO status=%d", status);
+
+    status = (*driver)->StopIO(driver, kObjectID_Device, 1);
+    CHECK(status == kAudioHardwareIllegalOperationError, "unbalanced StopIO status=%d", status);
 
     // Restarting IO resets sample time to zero, so it must also publish a different timeline seed.
     // Keeping the old seed makes CoreAudio treat the reset as time moving backwards during client

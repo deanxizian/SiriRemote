@@ -20,7 +20,7 @@ enum ConfigStore {
         }
     }
 
-    static private(set) var lastLoadError: String?
+    @MainActor static private(set) var lastLoadError: String?
 
     static var directory: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -36,27 +36,32 @@ enum ConfigStore {
         return directory.appendingPathComponent("config.jsonc")
     }
 
-    static func loadOrBootstrapText() -> String {
-        if let text = try? String(contentsOf: path, encoding: .utf8) {
-            if isRetiredSchemaConfig(text) {
-                do {
-                    let archived = try archiveRetiredConfig()
-                    try writeDefaultTemplate()
-                    NSLog("[SiriRemote] archived retired configuration at \(archived.path)")
-                    return defaultTemplate
-                } catch {
-                    NSLog("[SiriRemote] could not archive retired configuration: \(error)")
-                }
-            }
-            return text
-        }
-        try? writeDefaultTemplate()
-        return defaultTemplate
+    private static func readIfPresent(_ file: URL) throws -> Data? {
+        do { return try Data(contentsOf: file) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 
-    static func loadConfig() -> Config {
+    static func loadOrBootstrapText(at file: URL = path) throws -> String {
+        guard let data = try readIfPresent(file) else {
+            try writeDefaultTemplate(to: file)
+            return defaultTemplate
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ProductError.invalidFile(CocoaError(.fileReadInapplicableStringEncoding).localizedDescription)
+        }
+        if isRetiredSchemaConfig(text) {
+            let archived = try archiveRetiredConfig(at: file)
+            try writeDefaultTemplate(to: file)
+            NSLog("[SiriRemote] archived retired configuration at \(archived.path)")
+            return defaultTemplate
+        }
+        return text
+    }
+
+    @MainActor
+    static func loadConfig(at file: URL = path) -> Config {
         do {
-            let config = try loadAndValidate(loadOrBootstrapText())
+            let config = try loadAndValidate(loadOrBootstrapText(at: file))
             lastLoadError = nil
             return config
         } catch {
@@ -74,23 +79,24 @@ enum ConfigStore {
         }
     }
 
-    static func clearLoadError() {
+    @MainActor static func clearLoadError() {
         lastLoadError = nil
     }
 
-    static func save(_ config: Config) throws {
+    static func save(_ config: Config, to file: URL = path) throws {
         let serialized = try ConfigWriter.serialize(config)
         _ = try ConfigLoader.load(serialized)
-        if let existing = try? String(contentsOf: path, encoding: .utf8) {
-            let backup = path.appendingPathExtension("bak")
-            try? Data(existing.utf8).write(to: backup)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: backup.path
-            )
+        if let existing = try readIfPresent(file) {
+            // A deliberate settings change may repair a damaged file. Keep its
+            // exact bytes, without losing the last known good backup.
+            let valid = String(data: existing, encoding: .utf8).flatMap { try? ConfigLoader.load($0) } != nil
+            let backup = valid ? file.appendingPathExtension("bak")
+                : file.deletingLastPathComponent().appendingPathComponent("config.rejected-\(UUID()).jsonc")
+            try existing.write(to: backup, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
         }
-        try serialized.write(to: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+        try serialized.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     /// Mapping/profile builds used additional top-level objects and settings. They are deliberately
@@ -104,7 +110,8 @@ enum ConfigStore {
         return retired.contains { settings[$0] != nil }
     }
 
-    private static func archiveRetiredConfig() throws -> URL {
+    private static func archiveRetiredConfig(at file: URL) throws -> URL {
+        let directory = file.deletingLastPathComponent()
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
@@ -116,13 +123,14 @@ enum ConfigStore {
                 "config.retired-\(UUID().uuidString.lowercased()).jsonc"
             )
         }
-        try FileManager.default.moveItem(at: path, to: archive)
+        try FileManager.default.moveItem(at: file, to: archive)
         return archive
     }
 
-    private static func writeDefaultTemplate() throws {
-        try defaultTemplate.write(to: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+    private static func writeDefaultTemplate(to file: URL) throws {
+        // A different process may have recreated the file after the read.
+        try Data(defaultTemplate.utf8).write(to: file, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     static let defaultTemplate = """

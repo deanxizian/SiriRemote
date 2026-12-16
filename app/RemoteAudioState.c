@@ -14,6 +14,7 @@ static uint64_t gSession, gGeneration, gWrite, gRead, gEpoch, gUpdatedAt;
 static uint32_t gProducer, gConsumers;
 static int gAvailable, gAuthenticated, gQueryPending;
 static uint64_t gFreshnessTicks;
+static uint64_t gLastHeartbeat; // serial gQueue only
 
 static void initialize_client(void)
 {
@@ -33,7 +34,8 @@ static void invalidate_cache(void)
     gUpdatedAt = 0;
     pthread_mutex_unlock(&gLock);
 }
-static void send_request(const char *operation, uint64_t session, uint64_t end_frame)
+static void send_request(const char *operation, uint64_t session, uint64_t end_frame,
+                         uint64_t service_id, uint64_t issued_at)
 {
     if (!gConnection) {
         gConnection = xpc_connection_create_mach_service(SRM_CAPTURE_SERVICE, gQueue,
@@ -58,8 +60,10 @@ static void send_request(const char *operation, uint64_t session, uint64_t end_f
     xpc_dictionary_set_string(request, "operation", operation);
     xpc_dictionary_set_uint64(request, "session", session);
     xpc_dictionary_set_uint64(request, "endFrame", end_frame);
+    if (service_id) xpc_dictionary_set_uint64(request, "remoteService", service_id);
+    if (issued_at) xpc_dictionary_set_uint64(request, "issuedAt", issued_at);
     xpc_connection_t connection = gConnection;
-    int snapshot = strcmp(operation, "snapshot") == 0;
+    int snapshot = strcmp(operation, "snapshot") == 0 || strcmp(operation, "heartbeat") == 0;
     xpc_connection_send_message_with_reply(connection, request, gQueue, ^(xpc_object_t reply) {
         if (connection != gConnection) return;
         if (snapshot) gQueryPending = 0;
@@ -71,8 +75,9 @@ static void send_request(const char *operation, uint64_t session, uint64_t end_f
         }
         gAuthenticated = 1;
         pthread_mutex_lock(&gLock);
-        if (session == gSession && xpc_dictionary_get_uint64(reply, "session") == gSession) {
-            gAvailable = xpc_dictionary_get_bool(reply, "accepted") &&
+        if (session == gSession) {
+            gAvailable = xpc_dictionary_get_uint64(reply, "session") == gSession &&
+                         xpc_dictionary_get_bool(reply, "accepted") &&
                          xpc_dictionary_get_bool(reply, "available");
             gGeneration = xpc_dictionary_get_uint64(reply, "generation");
             gWrite = xpc_dictionary_get_uint64(reply, "writeIndex");
@@ -86,22 +91,26 @@ static void send_request(const char *operation, uint64_t session, uint64_t end_f
     });
     xpc_release(request);
 }
-int srm_capture_set_active(int active, uint64_t session)
+int srm_capture_set_active(int active, uint64_t session, uint64_t service_id)
 {
     initialize_client();
-    if (!session) return -1;
+    if (!session || (active && !service_id)) return -1;
     pthread_mutex_lock(&gLock);
     gSession = active ? session : 0;
     gAvailable = 0;
     gProducer = 0;
     pthread_mutex_unlock(&gLock);
-    dispatch_async(gQueue, ^{ send_request(active ? "begin" : "end", session, 0); });
+    uint64_t now = mach_continuous_time();
+    dispatch_async(gQueue, ^{
+        gLastHeartbeat = active ? now : 0;
+        send_request(active ? "begin" : "end", session, 0, service_id, now);
+    });
     return 0;
 }
 void srm_capture_seal(uint64_t session, uint64_t end_frame)
 {
     initialize_client();
-    dispatch_async(gQueue, ^{ send_request("seal", session, end_frame); });
+    dispatch_async(gQueue, ^{ send_request("seal", session, end_frame, 0, 0); });
 }
 int srm_remote_audio_state(uint64_t *generation, uint64_t *write_index, uint64_t *read_index,
                            uint32_t *producer_active, uint32_t *consumer_count,
@@ -120,8 +129,15 @@ int srm_remote_audio_state(uint64_t *generation, uint64_t *write_index, uint64_t
     *consumer_count = gConsumers;
     *start_io_epoch = gEpoch;
     pthread_mutex_unlock(&gLock);
+    // Only a live main-loop audio poll can renew capture. Stamp before
+    // dispatch so a queue backlog cannot keep an abandoned session alive.
+    uint64_t poll_time = mach_continuous_time();
     if (session) dispatch_async(gQueue, ^{
-        if (!gQueryPending) { gQueryPending = 1; send_request("snapshot", session, 0); }
+        if (gQueryPending) return;
+        gQueryPending = 1;
+        int renew = poll_time >= gLastHeartbeat && poll_time - gLastHeartbeat >= gFreshnessTicks;
+        if (renew) gLastHeartbeat = poll_time;
+        send_request(renew ? "heartbeat" : "snapshot", session, 0, 0, renew ? poll_time : 0);
     });
     return valid ? 0 : -1;
 }
